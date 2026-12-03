@@ -1,0 +1,45 @@
+{
+    "version": "0.2.0",
+    "configurations": [
+        {
+            "name": "GUI (debug)",
+            "type": "cppvsdbg",
+            "request": "launch",
+            "program": "${workspaceFolder}/target/debug/bigedit.exe",
+            "args": ["--gui"],
+            "cwd": "${workspaceFolder}",
+            "preLaunchTask": "cargo build (debug)",
+            "console": "integratedTerminal"
+        },
+        {
+            "name": "GUI 開啟目前檔案 (debug)",
+            "type": "cppvsdbg",
+            "request": "launch",
+            "program": "${workspaceFolder}/target/debug/bigedit.exe",
+            "args": ["--gui", "${file}"],
+            "cwd": "${workspaceFolder}",
+            "preLaunchTask": "cargo build (debug)",
+            "console": "integratedTerminal"
+        },
+        {
+            "name": "GUI (release)",
+            "type": "cppvsdbg",
+            "request": "launch",
+            "program": "${workspaceFolder}/target/release/bigedit.exe",
+            "args": ["--gui"],
+            "cwd": "${workspaceFolder}",
+            "preLaunchTask": "cargo build (release)",
+            "console": "integratedTerminal"
+        },
+        {
+            "name": "終端機版開啟目前檔案 (debug)",
+            "type": "cppvsdbg",
+            "request": "launch",
+            "program": "${workspaceFolder}/target/debug/bigedit.exe",
+            "args": ["${file}"],
+            "cwd": "${workspaceFolder}",
+            "preLaunchTask": "cargo build (debug)",
+            "console": "externalTerminal"
+        }
+    ]
+}

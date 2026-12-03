@@ -1,0 +1,22 @@
+# 編譯輸出（含 --target-dir 另外指定的 target\bench 等）
+/target/
+
+# BigEdit 執行時產生的檔案（存檔暫存、備份、救援檔、--bench 輸出）
+*.bigedit-tmp
+*.bigedit-bak*
+*.bigedit-recover*
+*.bench-out
+
+# 編輯器 / 系統
+.vscode/settings.json
+.idea/
+*.swp
+Thumbs.db
+Desktop.ini
+.DS_Store
+
+# Claude Code 個人設定
+.claude/settings.local.json
+
+# 測試用大檔
+*.bigfile
