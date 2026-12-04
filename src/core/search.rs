@@ -1,11 +1,11 @@
-//! 搜尋全部：以「行」為單位，從起點往後 / 往前 / 前後各半，找出最多 N 行含有關鍵字的行。
+//! Find all, by line: from a start position search forward / backward / half each way for up to N lines containing the query.
 //!
-//! - 與介面無關，只讀取 `Text` 快照，可以在背景執行緒執行。
-//! - 找到第 N+1 行就停（用來判斷「後面還有」），不會為了計數掃完整個檔案。
-//! - 以固定大小的視窗分段搜尋，每段之間檢查取消並回報進度。
+//! - UI-independent; reads only a `Text` snapshot, so it can run in a background thread.
+//! - Stops at line N+1 (to know "more follow") instead of scanning the whole file to count.
+//! - Searches in fixed-size windows, checking cancel and reporting progress between windows.
 
-use crate::buffer::Text;
-use crate::pattern::Pattern;
+use crate::core::buffer::Text;
+use crate::core::pattern::Pattern;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -13,10 +13,10 @@ use std::thread::JoinHandle;
 pub const MIN_LINES: usize = 10;
 pub const MAX_LINES: usize = 2000;
 pub const DEFAULT_LINES: usize = 200;
-/// 同一行最多計數到這個數字（超長單行有大量符合時，避免花太多時間計數）
+/// Max matches counted per line (avoids long counting on huge lines with many matches)
 pub const MAX_COUNT_PER_LINE: u32 = 9999;
 
-/// 每段搜尋視窗的大小：段與段之間檢查取消、回報進度（測試時設小，讓跨視窗的情況被測到）
+/// Search window size: cancel check and progress between windows (small in tests to exercise cross-window cases)
 #[cfg(not(test))]
 const WINDOW: u64 = 16 << 20;
 #[cfg(test)]
@@ -24,50 +24,50 @@ const WINDOW: u64 = 1000;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Dir {
-    /// 起點所在行（含）之後
+    /// From the start line (inclusive) onward
     After,
-    /// 起點所在行之前（不含該行）
+    /// Before the start line (exclusive)
     Before,
-    /// 之前 N/2 行 + 之後 N - N/2 行
+    /// N/2 lines before + N - N/2 lines after
     Around,
 }
 
-/// 一行搜尋結果
+/// One result line
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Hit {
-    /// 行首位移
+    /// Line start offset
     pub line_start: u64,
-    /// 行尾：換行字元的位置（沒有換行時為檔尾）
+    /// Line end: position of the newline (EOF if none)
     pub line_end: u64,
-    /// 行號（0-based）；行索引尚未完成時為 None
+    /// Line number (0-based); None while the line index is not ready
     pub line_no: Option<u64>,
-    /// 這一行第一個符合處的位移
+    /// Offset of the first match in this line
     pub first: u64,
-    /// 這一行有幾處符合（上限 MAX_COUNT_PER_LINE）
+    /// Number of matches in this line (capped at MAX_COUNT_PER_LINE)
     pub count: u32,
 }
 
-/// 一批搜尋結果
+/// A batch of results
 #[derive(Debug, Default)]
 pub struct Batch {
-    /// 由上到下排列
+    /// Top to bottom
     pub hits: Vec<Hit>,
-    /// 最後一行之後還有符合的行時：下一批「往後找」的起點（下一個符合行的行首）
+    /// If more matching lines follow the last: start of the next forward batch (start of the next matching line)
     pub next_after: Option<u64>,
-    /// 第一行之前還有符合的行時：下一批「往前找」的起點（第一行的行首）
+    /// If more matching lines precede the first: start of the next backward batch (start of the first line)
     pub next_before: Option<u64>,
-    /// 搜尋時文件的版本號，用來判斷結果是否過期
+    /// Document version at search time, used to detect stale results
     pub version: u64,
-    /// 被取消（hits 為取消前已找到的部分）
+    /// Cancelled (hits holds what was found before cancel)
     pub cancelled: bool,
 }
 
-/// 背景搜尋的控制：取消旗標、進度（已掃描的位元組數）、已找到的部分結果
+/// Background search control: cancel flag, progress (bytes scanned), partial results found so far
 #[derive(Default)]
 pub struct Ctl {
     pub cancel: AtomicBool,
     pub scanned: AtomicU64,
-    /// 邊找邊加入的結果（順序為找到的順序；「之前」方向是由下往上）
+    /// Results added as found (in found order; "before" direction runs bottom-up)
     found: Mutex<Vec<Hit>>,
 }
 
@@ -94,13 +94,13 @@ fn line_start(t: &Text, off: u64) -> u64 {
     t.rfind_byte(b'\n', off).map_or(0, |p| p + 1)
 }
 
-/// 起點在 [from, end) 內的第一個符合處；分段搜尋以便取消
+/// First match starting in [from, end); searched in windows so it can be cancelled
 fn find_chunked(t: &Text, pat: &Pattern, from: u64, end: u64, ctl: &Ctl) -> Result<Option<u64>, Cancelled> {
     let n = pat.len() as u64;
     let mut w = from;
     while w < end {
         let we = (w + WINDOW).min(end);
-        // 起點在 [w, we) 的符合處，資料最多延伸到 we + n - 1
+        // Matches starting in [w, we) extend at most to we + n - 1
         if let Some(p) = t.find_pat(pat, w, (we + n - 1).min(end)) {
             ctl.step(p - w)?;
             return Ok(Some(p));
@@ -111,13 +111,13 @@ fn find_chunked(t: &Text, pat: &Pattern, from: u64, end: u64, ctl: &Ctl) -> Resu
     Ok(None)
 }
 
-/// 完整落在 [lo, end) 內的最後一個符合處；分段搜尋以便取消
+/// Last match lying entirely within [lo, end); searched in windows so it can be cancelled
 fn rfind_chunked(t: &Text, pat: &Pattern, lo: u64, end: u64, ctl: &Ctl) -> Result<Option<u64>, Cancelled> {
     let n = pat.len() as u64;
     if end < lo + n {
         return Ok(None);
     }
-    // 本段要找的符合起點範圍是 [ws, hs)
+    // Match starts searched in this window: [ws, hs)
     let mut hs = end - n + 1;
     while hs > lo {
         let ws = lo.max(hs.saturating_sub(WINDOW));
@@ -131,7 +131,7 @@ fn rfind_chunked(t: &Text, pat: &Pattern, lo: u64, end: u64, ctl: &Ctl) -> Resul
     Ok(None)
 }
 
-/// 建立一行的結果：first 是這一行第一個符合處
+/// Build one line result: first is the line's first match
 fn make_hit(t: &Text, pat: &Pattern, ls: u64, first: u64) -> Hit {
     let le = t.find_byte(b'\n', first).unwrap_or(t.len());
     let mut count = 1;
@@ -148,7 +148,7 @@ fn make_hit(t: &Text, pat: &Pattern, ls: u64, first: u64) -> Hit {
     Hit { line_start: ls, line_end: le, line_no: t.line_of(ls), first, count }
 }
 
-/// 從行首 from 往後，收集最多 want 行。回傳 (結果, 下一批的起點)
+/// From line start from onward, collect up to want lines. Returns (results, start of next batch)
 fn collect_after(t: &Text, pat: &Pattern, from: u64, want: usize, ctl: &Ctl, out: &mut Vec<Hit>) -> Result<Option<u64>, Cancelled> {
     let len = t.len();
     let mut pos = from;
@@ -157,7 +157,7 @@ fn collect_after(t: &Text, pat: &Pattern, from: u64, want: usize, ctl: &Ctl, out
         let Some(p) = find_chunked(t, pat, pos, len, ctl)? else { return Ok(None) };
         let ls = line_start(t, p);
         if got == want {
-            // 第 want+1 行：只用來確認「後面還有」，並當作下一批的起點
+            // Line want+1: only confirms "more follow" and becomes the next batch start
             return Ok(Some(ls));
         }
         let hit = make_hit(t, pat, ls, p);
@@ -169,8 +169,8 @@ fn collect_after(t: &Text, pat: &Pattern, from: u64, want: usize, ctl: &Ctl, out
     Ok(None)
 }
 
-/// 從行首 before 往前（不含 before 所在行），收集最多 want 行（由下往上加入 out）。
-/// 回傳往前找下一批的起點
+/// From line start before backward (excluding before's line), collect up to want lines (added bottom-up to out).
+/// Returns the start of the next backward batch
 fn collect_before(t: &Text, pat: &Pattern, before: u64, want: usize, ctl: &Ctl, out: &mut Vec<Hit>) -> Result<Option<u64>, Cancelled> {
     let mut limit = before;
     let mut got = 0;
@@ -181,7 +181,7 @@ fn collect_before(t: &Text, pat: &Pattern, before: u64, want: usize, ctl: &Ctl, 
         }
         let ls = line_start(t, p);
         let le = t.find_byte(b'\n', ls).unwrap_or(t.len());
-        // 這一行的第一個符合處（關鍵字含換行等特殊情況時退回 p）
+        // First match in this line (falls back to p for special cases such as a query containing a newline)
         let first = t.find_pat(pat, ls, le.max(p + pat.len() as u64)).unwrap_or(p);
         let hit = make_hit(t, pat, ls, first);
         ctl.publish(&hit);
@@ -192,7 +192,7 @@ fn collect_before(t: &Text, pat: &Pattern, before: u64, want: usize, ctl: &Ctl, 
     Ok(None)
 }
 
-/// 搜尋全部。start 可以是任意位移，會對齊到所在行的行首。
+/// Find all. start may be any offset; it is aligned to its line start.
 pub fn search(t: &Text, pat: &Pattern, start: u64, dir: Dir, lines: usize, ctl: &Ctl) -> Batch {
     let mut batch = Batch { version: t.version(), ..Default::default() };
     if pat.is_empty() {
@@ -223,10 +223,10 @@ pub fn search(t: &Text, pat: &Pattern, start: u64, dir: Dir, lines: usize, ctl: 
     batch
 }
 
-/// 背景搜尋工作。
+/// Background search job.
 ///
-/// 持有文件快照（也就持有原檔的 mmap），所以存檔前必須先 `cancel_and_wait`，
-/// 否則 Windows 無法取代仍被映射的原檔。Drop 時也會自動取消並等待結束。
+/// Holds a document snapshot (and thus the original's mmap), so call `cancel_and_wait` before saving,
+/// otherwise Windows cannot replace the still-mapped original. Drop also cancels and waits.
 pub struct Job {
     ctl: Arc<Ctl>,
     handle: Option<JoinHandle<Batch>>,
@@ -234,10 +234,10 @@ pub struct Job {
 }
 
 impl Job {
-    /// 在背景執行緒開始搜尋。text 應為 `Buffer::snapshot()` 取得的快照。
+    /// Start searching in a background thread. text should be a snapshot from `Buffer::snapshot()`.
     pub fn spawn(mut text: Text, pat: Pattern, start: u64, dir: Dir, lines: usize) -> Job {
         let ctl = Arc::new(Ctl::default());
-        // 進度的分母：最多掃過的位元組數
+        // Progress denominator: max bytes scanned
         let total = match dir {
             Dir::After => text.len().saturating_sub(start),
             Dir::Before => start.min(text.len()),
@@ -246,31 +246,31 @@ impl Job {
         .max(1);
         let c = ctl.clone();
         let handle = std::thread::spawn(move || {
-            // 快照建立後行索引可能已完成：補上行號
+            // The line index may have finished after the snapshot: fill in line numbers
             text.refresh_lines();
             search(&text, &pat, start, dir, lines, &c)
         });
         Job { ctl, handle: Some(handle), total }
     }
 
-    /// 進度 0..1
+    /// Progress 0..1
     pub fn progress(&self) -> f32 {
         (self.ctl.scanned.load(Ordering::Relaxed) as f64 / self.total as f64).min(1.0) as f32
     }
 
-    /// 目前已找到的部分結果（由上到下排序）
+    /// Partial results found so far (sorted top to bottom)
     pub fn partial(&self) -> Vec<Hit> {
         let mut v = self.ctl.found.lock().map(|f| f.clone()).unwrap_or_default();
         v.sort_by_key(|h| h.line_start);
         v
     }
 
-    /// 已找到的行數（不複製結果，給畫面判斷是否需要更新）
+    /// Lines found so far (no copy; lets the UI decide whether to refresh)
     pub fn found_count(&self) -> usize {
         self.ctl.found.lock().map_or(0, |f| f.len())
     }
 
-    /// 完成時回傳結果（只會回傳一次）；尚未完成回傳 None
+    /// Returns the result when done (only once); None while running
     pub fn poll(&mut self) -> Option<Batch> {
         if self.handle.as_ref()?.is_finished() {
             return self.handle.take()?.join().ok();
@@ -287,7 +287,7 @@ impl Job {
         self.ctl.cancel.store(true, Ordering::Relaxed);
     }
 
-    /// 取消並等待背景執行緒結束（之後快照與 mmap 都已釋放）。回傳取消前已完成的結果。
+    /// Cancel and wait for the background thread (snapshot and mmap released afterwards). Returns results found before cancel.
     pub fn cancel_and_wait(&mut self) -> Option<Batch> {
         self.cancel();
         self.handle.take()?.join().ok()
@@ -303,9 +303,9 @@ impl Drop for Job {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::buffer::Buffer;
+    use crate::core::buffer::Buffer;
 
-    /// 測試用：大小寫需一致的搜尋
+    /// Test helper: case-sensitive search
     fn search(t: &Text, n: &[u8], start: u64, dir: Dir, lines: usize, ctl: &Ctl) -> Batch {
         super::search(t, &Pattern::exact(n), start, dir, lines, ctl)
     }
@@ -327,7 +327,7 @@ mod tests {
         b
     }
 
-    /// 暴力解：每一行 (行首, 行尾, 行號, 第一個符合處, 符合數)
+    /// Brute force: per line (start, end, line, first match, count)
     fn model_lines(m: &[u8], needle: &[u8]) -> Vec<(u64, u64, u64, u64, u32)> {
         let mut out = Vec::new();
         let mut ls = 0usize;
@@ -371,7 +371,7 @@ mod tests {
         let mut s = 99;
         let data = gen(&mut s, 3000);
         let mut b = open("all.txt", &data);
-        // 打散成多個 piece，確保跨 piece 也正確
+        // Split into many pieces to verify cross-piece correctness
         let mut model = data.clone();
         for _ in 0..40 {
             let pos = rnd(&mut s) % (model.len() as u64);
@@ -390,7 +390,7 @@ mod tests {
                 let split = all.partition_point(|l| l.0 < ls0);
                 let (prev, next) = (&all[..split], &all[split..]);
 
-                // 之後
+                // after
                 let r = search(&t, needle, start, Dir::After, want, &ctl);
                 let exp = &next[..want.min(next.len())];
                 assert_eq!(as_tuples(&r), exp, "after {:?}", needle);
@@ -398,13 +398,13 @@ mod tests {
                 assert_eq!(r.next_before, None);
                 assert!(!r.cancelled);
 
-                // 之前
+                // before
                 let r = search(&t, needle, start, Dir::Before, want, &ctl);
                 let exp = &prev[prev.len().saturating_sub(want)..];
                 assert_eq!(as_tuples(&r), exp, "before {:?}", needle);
                 assert_eq!(r.next_before, (prev.len() > want).then(|| exp[0].0));
 
-                // 前後各半
+                // half each way
                 let r = search(&t, needle, start, Dir::Around, want, &ctl);
                 let (nb, na) = (want / 2, want - want / 2);
                 let mut exp = prev[prev.len().saturating_sub(nb)..].to_vec();
@@ -415,7 +415,7 @@ mod tests {
                 assert_eq!(as_tuples(&r), exp, "around {:?}", needle);
             }
 
-            // 接續：一批一批往後找，剛好涵蓋所有符合的行一次
+            // Continuation: batches forward cover every matching line exactly once
             let mut got = Vec::new();
             let mut from = Some(0);
             while let Some(f) = from {
@@ -425,7 +425,7 @@ mod tests {
             }
             assert_eq!(got, all, "after continuation {:?}", needle);
 
-            // 接續：從檔尾一批一批往前找（「之前」不含起點那一行，所以最後一行用「之後」補上）
+            // Continuation: batches backward from EOF ("before" excludes the start line, so "after" adds the last line)
             let end = model.len() as u64;
             let mut got = as_tuples(&search(&t, needle, end, Dir::After, MAX_LINES, &ctl));
             let mut from = Some(end);
@@ -447,15 +447,15 @@ mod tests {
         let ctl = Ctl::default();
         let r = search(&t, b"aa", 0, Dir::After, 10, &ctl);
         let rows: Vec<_> = r.hits.iter().map(|h| (h.line_no, h.count, h.first)).collect();
-        // 第 0 行 3 處（不受 \r 影響），第 2 行 1 處，最後一行（無換行）1 處
+        // Line 0 has 3 matches (unaffected by \r), line 2 has 1, last line (no newline) has 1
         assert_eq!(rows, vec![(Some(0), 3, 0), (Some(2), 1, 14), (Some(3), 1, 17)]);
-        assert_eq!(r.hits[0].line_end, 9, "行尾是 \\n 的位置");
+        assert_eq!(r.hits[0].line_end, 9, "line end is the position of \\n");
         assert_eq!(r.hits[2].line_end, t.len());
-        // 重疊計數：在 "aaaa" 找 "aa" 有 3 處
+        // Overlapping count: "aa" in "aaaa" has 3 matches
         let b2 = open("ov.txt", b"aaaa\n");
         let r = search(&b2.snapshot(), b"aa", 0, Dir::After, 10, &ctl);
         assert_eq!(r.hits[0].count, 3);
-        // 空關鍵字、空檔案
+        // Empty query, empty file
         assert!(search(&t, b"", 0, Dir::After, 10, &ctl).hits.is_empty());
         let e = open("empty.txt", b"");
         let r = search(&e.snapshot(), b"aa", 0, Dir::Around, 10, &ctl);
@@ -465,14 +465,14 @@ mod tests {
     #[test]
     fn ignore_case() {
         let mut b = open("case.txt", b"Key\nno\nkEY key\nKEX\n");
-        b.insert(9, b"y k"); // 第 3 行變成 "kE" + "y k" + "Y key"，"kEy" 跨 piece
+        b.insert(9, b"y k"); // line 3 becomes "kE" + "y k" + "Y key"; "kEy" spans pieces
         let t = b.snapshot();
         let rows = |r: Batch| r.hits.iter().map(|h| (h.line_no.unwrap(), h.first, h.count)).collect::<Vec<_>>();
         let p = Pattern::new(b"key", false);
         let exp = vec![(0, 0, 1), (2, 7, 2)];
         assert_eq!(rows(super::search(&t, &p, 0, Dir::After, 10, &Ctl::default())), exp);
         assert_eq!(rows(super::search(&t, &p, t.len(), Dir::Before, 10, &Ctl::default())), exp);
-        // 大小寫需一致：只有 "key"
+        // Match case: only "key"
         let p = Pattern::new(b"key", true);
         assert_eq!(rows(super::search(&t, &p, 0, Dir::After, 10, &Ctl::default())), vec![(2, 14, 1)]);
     }
@@ -492,7 +492,7 @@ mod tests {
             if let Some(b) = job.poll() {
                 return b;
             }
-            assert!(t.elapsed().as_secs() < 30, "背景搜尋逾時");
+            assert!(t.elapsed().as_secs() < 30, "background search timed out");
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
     }
@@ -508,7 +508,7 @@ mod tests {
             let start = data.len() as u64 / 2;
             let direct = search(&b.snapshot(), b"needle", start, dir, 50, &ctl);
             let mut job = Job::spawn(b.snapshot(), Pattern::exact(b"needle"), start, dir, 50);
-            // 背景執行時主執行緒繼續編輯，不影響結果
+            // Main thread keeps editing while running; results unaffected
             for i in 0..200 {
                 b.insert(i * 7, b"needle");
             }
@@ -516,10 +516,10 @@ mod tests {
             assert_eq!(r.hits, direct.hits, "{dir:?}");
             assert_eq!((r.next_after, r.next_before), (direct.next_after, direct.next_before));
             assert_eq!(r.version, direct.version);
-            // 邊找邊出現的部分結果，完成後應等於最終結果
+            // Partial results while running must equal the final result when done
             assert_eq!(job.partial(), r.hits);
             assert_eq!(job.found_count(), r.hits.len());
-            assert!(job.poll().is_none(), "結果只回傳一次");
+            assert!(job.poll().is_none(), "result returned only once");
             assert!(!job.is_running());
         }
     }
@@ -535,13 +535,13 @@ mod tests {
         let mut b = Buffer::open(&path).unwrap();
         b.wait_index();
 
-        // 找不到：完成時進度為 100%
+        // Not found: progress is 100% when done
         let mut job = Job::spawn(b.snapshot(), Pattern::exact(b"no-such-thing"), 0, Dir::After, 10);
         let r = wait(&mut job);
         assert!(r.hits.is_empty() && !r.cancelled);
         assert_eq!(job.progress(), 1.0);
 
-        // 取消並等待後，快照（和它持有的 mmap）已釋放，存檔可以取代原檔
+        // After cancel and wait, the snapshot (and its mmap) is released, so a save can replace the original
         let mut job = Job::spawn(b.snapshot(), Pattern::exact(b"no-such-thing"), 0, Dir::Around, 10);
         let r = job.cancel_and_wait().expect("batch");
         assert!(r.hits.is_empty());
@@ -550,7 +550,7 @@ mod tests {
         b.save(&path).unwrap();
         assert!(std::fs::read(&path).unwrap().starts_with(b"saved "));
 
-        // 執行中直接丟掉 Job：Drop 會取消並等待，不會卡住
+        // Dropping a running Job: Drop cancels and waits without hanging
         let job = Job::spawn(b.snapshot(), Pattern::exact(b"no-such-thing"), 0, Dir::After, 10);
         drop(job);
         b.insert(0, b"again ");
@@ -565,13 +565,13 @@ mod tests {
         let ctl = Ctl::default();
         let r = search(&b.snapshot(), b"no-such-thing", 0, Dir::After, 10, &ctl);
         assert!(r.hits.is_empty() && !r.cancelled);
-        // 找不到時剛好掃過整個檔案一次
+        // Not found: the whole file is scanned exactly once
         assert_eq!(ctl.scanned.load(Ordering::Relaxed), data.len() as u64);
         let ctl = Ctl::default();
         ctl.cancel.store(true, Ordering::Relaxed);
         let r = search(&b.snapshot(), b"no-such-thing", 0, Dir::Around, 10, &ctl);
         assert!(r.cancelled);
-        // 版本號：修改後的快照版本不同
+        // Version: a snapshot after an edit has a different version
         let v0 = b.snapshot().version();
         b.insert(0, b"x");
         let r = search(&b.snapshot(), b"x", 0, Dir::After, 10, &Ctl::default());

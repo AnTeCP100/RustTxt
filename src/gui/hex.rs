@@ -1,31 +1,31 @@
-//! 二進位（十六進位）檢視 / 編輯。
-//! 每列 16 位元組，列號 = 位移 / 16，因此不需要行索引，開啟後立即可捲動到任何位置。
-//! 左側為十六進位欄、右側為 ASCII 欄，Tab 切換；預設覆寫模式，Insert 鍵切換插入模式。
+//! Binary (hex) view / editing.
+//! 16 bytes per row, row = offset / 16, so no line index is needed and any position is reachable right after opening.
+//! Hex column on the left, ASCII column on the right, Tab switches; overwrite by default, Insert toggles insert mode.
 
-use crate::doc::{parse_hex, to_hex, Doc, MAX_CLIPBOARD};
-use crate::gui::HIGHLIGHT;
-use crate::pattern::Pattern;
+use crate::core::doc::{parse_hex, to_hex, Doc, MAX_CLIPBOARD};
+use crate::gui::widgets::HIGHLIGHT;
+use crate::core::pattern::Pattern;
 use eframe::egui::{self, pos2, vec2, Align2, Event, EventFilter, FontId, ImeEvent, Key, Modifiers, Rect, Sense, Stroke};
 
-/// 每列位元組數
+/// Bytes per row
 pub const BPR: u64 = 16;
 const SCROLLBAR_W: f32 = 14.0;
 const PAD_X: f32 = 6.0;
 
 #[derive(Default)]
 pub struct HexView {
-    /// 視窗第一列的列號
+    /// Row number of the first visible row
     top_row: u64,
-    /// 0 = 下一個輸入的是高位 nibble，1 = 低位
+    /// 0 = next input is the high nibble, 1 = low nibble
     nibble: u8,
-    /// 焦點在右側 ASCII 欄
+    /// Focus is in the ASCII column
     pub ascii: bool,
-    /// 插入模式（預設為覆寫）
+    /// Insert mode (default is overwrite)
     pub insert: bool,
     wheel_acc: f32,
 }
 
-/// 各欄位的欄號（以等寬字元為單位）
+/// Column positions of each field (in monospace cells)
 struct Layout {
     off_digits: usize,
 }
@@ -43,7 +43,7 @@ impl Layout {
     }
 }
 
-/// 複製選取內容：十六進位欄複製成 "4A 6F 68"，ASCII 欄複製成文字
+/// Copy selection: hex column copies "4A 6F 68", ASCII column copies text
 pub fn copy_text(d: &Doc, ascii: bool) -> Option<Result<String, String>> {
     let limit = if ascii { MAX_CLIPBOARD } else { MAX_CLIPBOARD / 3 };
     d.selected_bytes(limit)
@@ -51,7 +51,7 @@ pub fn copy_text(d: &Doc, ascii: bool) -> Option<Result<String, String>> {
 }
 
 impl HexView {
-    /// 切換進二進位模式時呼叫：讓游標所在列出現在畫面中
+    /// Called when entering binary mode: bring the cursor row into view
     pub fn reset(&mut self, d: &Doc) {
         self.nibble = 0;
         self.top_row = (d.cursor / BPR).saturating_sub(4);
@@ -69,7 +69,7 @@ impl HexView {
         )
     }
 
-    /// 寫入位元組（依覆寫 / 插入模式）
+    /// Write a byte (overwrite / insert mode)
     fn write(&mut self, d: &mut Doc, bytes: &[u8]) {
         if self.insert {
             d.insert(bytes);
@@ -79,7 +79,7 @@ impl HexView {
         self.nibble = 0;
     }
 
-    /// 在十六進位欄輸入一個 nibble
+    /// Type one nibble in the hex column
     fn nibble_input(&mut self, d: &mut Doc, v: u8) {
         if self.nibble == 0 {
             if self.insert || d.cursor >= d.buf.len() {
@@ -104,15 +104,12 @@ impl HexView {
         }
     }
 
-    /// 回傳 true 表示游標或內容改變
+    /// Returns true if the cursor or content changed
     fn handle_key(&mut self, d: &mut Doc, key: Key, m: Modifiers, rows: usize) -> bool {
         let (shift, cmd) = (m.shift, m.command);
         let len = d.buf.len();
         let c = d.cursor;
         let page = BPR * rows.saturating_sub(1).max(1) as u64;
-        if !matches!(key, Key::Insert) {
-            self.nibble = 0;
-        }
         match key {
             Key::ArrowLeft => match d.selection() {
                 Some((s, _)) if !shift => d.set_cursor(s, false),
@@ -151,7 +148,11 @@ impl HexView {
                 d.redo();
             }
             Key::Escape => d.anchor = None,
+            // Keys that also produce text (hex digits) must not reset the nibble
             _ => return false,
+        }
+        if key != Key::Insert {
+            self.nibble = 0;
         }
         true
     }
@@ -181,7 +182,7 @@ impl HexView {
         let sb_rect = Rect::from_min_max(pos2(rect.right() - SCROLLBAR_W, rect.top()), rect.right_bottom());
         let rows = ((rect.height() / line_h).floor() as usize).max(1);
 
-        // ---- 焦點 ----
+        // ---- focus ----
         if resp.clicked() || resp.drag_started() || std::mem::take(focus_editor) {
             resp.request_focus();
         }
@@ -190,7 +191,7 @@ impl HexView {
         });
         let focused = resp.has_focus();
 
-        // ---- 鍵盤 / 文字輸入 ----
+        // ---- keyboard / text input ----
         if focused {
             let events = ctx.input(|i| i.events.clone());
             for ev in events {
@@ -244,7 +245,7 @@ impl HexView {
         let max_top = total_rows.saturating_sub(rows as u64);
         let lay = Layout::new(len);
 
-        // ---- 滑鼠滾輪 ----
+        // ---- mouse wheel ----
         if resp.hovered() {
             let dy = ctx.input(|i| i.smooth_scroll_delta.y);
             if dy != 0.0 {
@@ -257,7 +258,7 @@ impl HexView {
             }
         }
 
-        // ---- 捲軸 ----
+        // ---- scrollbar ----
         let track_h = sb_rect.height();
         let thumb_h = (track_h * rows as f32 / total_rows as f32).clamp(24.0, track_h);
         let sb_resp = ui.interact(sb_rect, id.with("hex_scrollbar"), Sense::click_and_drag());
@@ -268,7 +269,7 @@ impl HexView {
             }
         }
 
-        // ---- 滑鼠點擊 / 拖曳選取 ----
+        // ---- mouse click / drag selection ----
         let x0 = rect.left() + PAD_X;
         let on_sb = ctx.input(|i| i.pointer.press_origin()).is_some_and(|p| sb_rect.contains(p));
         if !on_sb && (resp.is_pointer_button_down_on() || resp.drag_started()) {
@@ -296,7 +297,7 @@ impl HexView {
                 let row = self.top_row as i64 + ((p.y - rect.top()) / line_h).floor() as i64;
                 let off = ((row.max(0) as u64) * BPR + i as u64).min(len);
                 let extend = !pressed || shift;
-                // 往後拖曳時把滑鼠下的位元組也包含進選取
+                // When dragging forward, include the byte under the mouse
                 let anchor = d.anchor.unwrap_or(d.cursor);
                 let pos = if extend && off >= anchor { (off + 1).min(len) } else { off };
                 d.set_cursor(pos, extend);
@@ -305,7 +306,7 @@ impl HexView {
             }
         }
 
-        // ---- 讓游標保持可見 ----
+        // ---- keep the cursor visible ----
         let crow = d.cursor / BPR;
         match std::mem::take(follow) {
             0 => {}
@@ -324,7 +325,7 @@ impl HexView {
         }
         self.top_row = self.top_row.min(max_top);
 
-        // ---- 繪製 ----
+        // ---- drawing ----
         let text_color = visuals.text_color();
         let weak = visuals.weak_text_color();
         let sel_color = visuals.selection.bg_fill;
@@ -333,7 +334,7 @@ impl HexView {
         let sel = d.selection();
         let in_sel = |o: u64| sel.is_some_and(|(s, e)| o >= s && o < e);
 
-        // 位移欄背景與分隔線
+        // Offset column background and separator
         painter.rect_filled(
             Rect::from_min_max(rect.left_top(), pos2(col_x(lay.off_digits) + char_w, rect.bottom())),
             0.0,
@@ -344,7 +345,7 @@ impl HexView {
 
         let first = self.top_row * BPR;
         let block = d.buf.read(first, first + rows as u64 * BPR);
-        // 搜尋字串標亮：標記畫面範圍內符合處的每個位元組
+        // Search highlight: mark every byte of matches within the visible range
         let mut marks = vec![false; block.len()];
         if let Some(nd) = highlight.filter(|n| !n.is_empty()) {
             for m in nd.find_iter(&block) {
@@ -388,7 +389,7 @@ impl HexView {
                     painter.rect_filled(Rect::from_min_size(pos2(ax, y), vec2(char_w, line_h)), 0.0, HIGHLIGHT);
                 }
                 if in_sel(o) {
-                    // 與下一個也被選取的位元組相連，選取區塊看起來是連續的
+                    // Join with the next selected byte so the selection looks continuous
                     let w = if i < 15 && in_sel(o + 1) { (lay.hex_col(i + 1) - lay.hex_col(i)) as f32 } else { 2.0 };
                     painter.rect_filled(Rect::from_min_size(pos2(hx, y), vec2(w * char_w, line_h)), 0.0, sel_color);
                     painter.rect_filled(Rect::from_min_size(pos2(ax, y), vec2(char_w, line_h)), 0.0, sel_color);
@@ -400,7 +401,7 @@ impl HexView {
             }
         }
 
-        // 游標：作用中的欄畫實心游標，另一欄畫外框
+        // Cursor: solid in the active column, outline in the other
         if crow >= self.top_row && crow < self.top_row + rows as u64 {
             let i = (d.cursor % BPR) as usize;
             let y = rect.top() + (crow - self.top_row) as f32 * line_h;
@@ -421,7 +422,7 @@ impl HexView {
             }
         }
 
-        // 捲軸外觀
+        // Scrollbar appearance
         painter.rect_filled(sb_rect, 0.0, visuals.faint_bg_color);
         if max_top > 0 {
             let frac = self.top_row as f32 / max_top as f32;
@@ -430,5 +431,41 @@ impl HexView {
             let c = if sb_resp.hovered() || sb_resp.dragged() { visuals.widgets.hovered.bg_fill } else { visuals.widgets.inactive.bg_fill };
             painter.rect_filled(thumb, 4.0, c);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::buffer::Buffer;
+    use std::path::Path;
+
+    fn doc(bytes: &[u8]) -> Doc {
+        let p = Path::new("t.bin");
+        let mut b = Buffer::from_bytes(p, bytes.to_vec());
+        b.wait_index();
+        Doc::from_buffer(b, p)
+    }
+
+    /// A typed digit arrives as a key event, then a text event
+    fn type_hex(h: &mut HexView, d: &mut Doc, ch: char, key: Key) {
+        h.handle_key(d, key, Modifiers::NONE, 20);
+        h.nibble_input(d, ch.to_digit(16).unwrap() as u8);
+    }
+
+    #[test]
+    fn two_digits_write_one_byte() {
+        let mut d = doc(&[0x00, 0x11, 0x22]);
+        let mut h = HexView::default();
+        type_hex(&mut h, &mut d, 'A', Key::A);
+        type_hex(&mut h, &mut d, '7', Key::Num7);
+        type_hex(&mut h, &mut d, 'F', Key::F);
+        type_hex(&mut h, &mut d, '3', Key::Num3);
+        assert_eq!(d.buf.read(0, 3), vec![0xA7, 0xF3, 0x22]);
+        assert_eq!(d.cursor, 2);
+        // A movement key starts the next byte at the high nibble
+        type_hex(&mut h, &mut d, 'B', Key::B);
+        h.handle_key(&mut d, Key::ArrowRight, Modifiers::NONE, 20);
+        assert_eq!(h.nibble, 0);
     }
 }

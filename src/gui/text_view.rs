@@ -1,0 +1,702 @@
+//! Text view component: draws visible lines, scrollbars, line numbers; handles keyboard / mouse / IME.
+//! Used by the main editor and by each compare pane.
+
+use super::*;
+use super::widgets::HIGHLIGHT;
+
+const SCROLLBAR_W: f32 = 14.0;
+const PAD_X: f32 = 6.0;
+
+fn normalize_newlines(s: &str, nl: &[u8]) -> Vec<u8> {
+    let s = s.replace("\r\n", "\n");
+    if nl == b"\r\n" { s.replace('\n', "\r\n").into_bytes() } else { s.into_bytes() }
+}
+
+/// Scroll / cursor-follow / IME state of one text view
+pub(crate) struct TextView {
+    /// Start offset of the first visible line
+    pub top: u64,
+    /// Horizontal scroll (columns)
+    pub col_off: usize,
+    pub rows: usize,
+    pub cols: usize,
+    /// Scroll to the cursor this frame (0 = no, 1 = just visible, 2 = centered)
+    pub follow: u8,
+    /// Request keyboard focus this frame
+    pub focus: bool,
+    wheel_acc: f32,
+    /// IME preedit text
+    pub preedit: String,
+    /// Area and row height of the last frame (compare bands)
+    pub rect: Rect,
+    pub line_h: f32,
+    /// Widest line seen so far (columns): range of the horizontal scrollbar
+    hmax: usize,
+}
+
+/// Background and intra-line ranges for one line
+pub(crate) struct LineDeco<'a> {
+    pub bg: Color32,
+    /// Byte ranges within the line content
+    pub spans: &'a [std::ops::Range<usize>],
+    pub span_bg: Color32,
+}
+
+/// Per-line decoration provided by the caller (compare mode)
+pub(crate) trait Decor {
+    /// Decoration of a 0-based line
+    fn line(&self, line: u64) -> Option<LineDeco<'_>>;
+    /// Marker drawn above the given line (lines that exist only on the other side are inserted there)
+    fn gap_above(&self, line: u64) -> Option<Color32>;
+    /// Frame around a line range (current difference); an empty range is drawn as a thick line
+    fn frame(&self) -> Option<(std::ops::Range<u64>, Color32)> {
+        None
+    }
+    /// Text colors of a line (syntax highlighting): byte ranges within the line content
+    fn fg(&self, _line: u64) -> Option<&[(std::ops::Range<usize>, Color32)]> {
+        None
+    }
+}
+
+pub(crate) struct ViewOpts<'a> {
+    pub font_size: f32,
+    pub needle: Option<&'a Pattern>,
+    pub decor: Option<&'a dyn Decor>,
+    pub line_numbers: bool,
+    /// Lowest allowed top line (compare mode: the last line stops at the middle)
+    pub max_top: Option<u64>,
+}
+
+#[derive(Default)]
+pub(crate) struct ViewOut {
+    pub msg: Option<String>,
+    pub focused: bool,
+    /// Clicked or dragged in the text area this frame
+    pub pointer: bool,
+}
+
+impl Default for TextView {
+    fn default() -> Self {
+        TextView { top: 0, col_off: 0, rows: 30, cols: 80, follow: 0, focus: false, wheel_acc: 0.0, preedit: String::new(), rect: Rect::NOTHING, line_h: 16.0, hmax: 0 }
+    }
+}
+
+impl TextView {
+    pub fn focused() -> Self {
+        TextView { focus: true, ..Default::default() }
+    }
+
+    pub fn reset(&mut self) {
+        self.top = 0;
+        self.col_off = 0;
+        self.hmax = 0;
+        self.preedit.clear();
+        self.focus = true;
+    }
+
+    /// 0-based line at the top of the view (None while the line index is not ready)
+    pub fn top_line(&self, d: &Doc) -> Option<u64> {
+        d.buf.line_of(self.top)
+    }
+
+    pub fn scroll_to_line(&mut self, d: &Doc, line: u64) {
+        if let Some(off) = d.buf.offset_of_line(line) {
+            self.top = off;
+        }
+    }
+
+    pub fn show(&mut self, ui: &mut egui::Ui, d: &mut Doc, o: &ViewOpts) -> ViewOut {
+        let mut out = ViewOut::default();
+        let rect = ui.available_rect_before_wrap();
+        let resp = ui.allocate_rect(rect, Sense::click_and_drag());
+        let id = resp.id;
+        let ctx = ui.ctx().clone();
+        let painter = ui.painter_at(rect);
+        let visuals = ui.visuals().clone();
+        painter.rect_filled(rect, 0.0, visuals.extreme_bg_color);
+
+        let font = FontId::monospace(o.font_size);
+        let (char_w, line_h) = ctx.fonts_mut(|f| (f.glyph_width(&font, '0'), f.row_height(&font)));
+        let digits = if o.line_numbers { d.buf.line_count().map_or(0, |n| n.to_string().len().max(3)) } else { 0 };
+        let gutter_w = if digits > 0 { digits as f32 * char_w + 2.0 * PAD_X } else { 0.0 };
+        // Horizontal scrollbar along the bottom; the text area ends above it
+        let hb_rect = Rect::from_min_max(pos2(rect.left() + gutter_w, rect.bottom() - SCROLLBAR_W), pos2(rect.right() - SCROLLBAR_W, rect.bottom()));
+        let rect = Rect::from_min_max(rect.left_top(), pos2(rect.right(), hb_rect.top()));
+        let sb_rect = Rect::from_min_max(pos2(rect.right() - SCROLLBAR_W, rect.top()), rect.right_bottom());
+        let text_rect = Rect::from_min_max(pos2(rect.left() + gutter_w + PAD_X, rect.top()), pos2(sb_rect.left(), rect.bottom()));
+        self.rect = rect;
+        self.line_h = line_h;
+        self.rows = ((rect.height() / line_h).floor() as usize).max(1);
+        self.cols = ((text_rect.width() / char_w).floor() as usize).max(1);
+        let rows = self.rows;
+
+        // ---- focus ----
+        if resp.clicked() || resp.drag_started() || std::mem::take(&mut self.focus) {
+            resp.request_focus();
+        }
+        ctx.memory_mut(|m| {
+            m.set_focus_lock_filter(id, EventFilter { tab: true, horizontal_arrows: true, vertical_arrows: true, escape: false })
+        });
+        let focused = resp.has_focus();
+        out.focused = focused;
+
+        // ---- keyboard / text input ----
+        if focused {
+            let events = ctx.input(|i| i.events.clone());
+            for ev in events {
+                match ev {
+                    Event::Text(t) if !t.is_empty() => {
+                        d.insert(t.as_bytes());
+                        self.follow = 1;
+                    }
+                    Event::Paste(t) => {
+                        let b = normalize_newlines(&t, d.newline);
+                        d.insert(&b);
+                        d.break_undo_group();
+                        self.follow = 1;
+                    }
+                    Event::Copy | Event::Cut => match d.selected_text() {
+                        Some(Ok(s)) => {
+                            ctx.copy_text(s);
+                            if ev == Event::Cut {
+                                d.delete_selection();
+                                self.follow = 1;
+                            }
+                        }
+                        Some(Err(m)) => out.msg = Some(m),
+                        None => {}
+                    },
+                    Event::Ime(ImeEvent::Preedit { text, .. }) => self.preedit = text,
+                    Event::Ime(ImeEvent::Commit(t)) => {
+                        self.preedit.clear();
+                        if !t.is_empty() {
+                            d.insert(t.as_bytes());
+                            self.follow = 1;
+                        }
+                    }
+                    Event::Key { key, pressed: true, modifiers, .. } => {
+                        if handle_key(d, key, modifiers, rows, &mut self.top) {
+                            self.follow = 1;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        // ---- mouse wheel ----
+        if resp.hovered() {
+            let delta = ctx.input(|i| i.smooth_scroll_delta);
+            if delta.y != 0.0 {
+                self.wheel_acc -= delta.y / line_h;
+                let n = self.wheel_acc.trunc();
+                if n != 0.0 {
+                    self.top = d.move_lines(d.line_start(self.top.min(d.buf.len())), n as i64);
+                    self.wheel_acc -= n;
+                }
+            }
+            if delta.x != 0.0 {
+                let c = (self.col_off as f32 - delta.x / char_w).max(0.0);
+                self.col_off = c.round() as usize;
+            }
+        }
+
+        // ---- scrollbar ----
+        let len = d.buf.len();
+        let total_lines = d.buf.line_count();
+        let track_h = sb_rect.height();
+        let thumb_h = match total_lines {
+            Some(n) if n > 0 => (track_h * rows as f32 / n as f32).clamp(24.0, track_h),
+            _ => 24.0,
+        };
+        let sb_resp = ui.interact(sb_rect, id.with("scrollbar"), Sense::click_and_drag());
+        if sb_resp.is_pointer_button_down_on() && len > 0 {
+            if let Some(p) = sb_resp.interact_pointer_pos() {
+                let frac = ((p.y - sb_rect.top() - thumb_h / 2.0) / (track_h - thumb_h).max(1.0)).clamp(0.0, 1.0);
+                self.top = d.line_start((frac as f64 * len as f64) as u64);
+                if frac >= 1.0 {
+                    self.top = d.move_lines(d.line_start(len), -(rows as i64 - 1));
+                }
+            }
+        }
+
+        // ---- horizontal scrollbar ----
+        let hrange = self.hmax.max(self.col_off + self.cols).max(1);
+        let hthumb_w = (hb_rect.width() * self.cols as f32 / hrange as f32).clamp(24.0, hb_rect.width());
+        let hb_resp = ui.interact(hb_rect, id.with("hscrollbar"), Sense::click_and_drag());
+        if hb_resp.is_pointer_button_down_on() {
+            if let Some(p) = hb_resp.interact_pointer_pos() {
+                let frac = ((p.x - hb_rect.left() - hthumb_w / 2.0) / (hb_rect.width() - hthumb_w).max(1.0)).clamp(0.0, 1.0);
+                self.col_off = (frac * hrange.saturating_sub(self.cols) as f32).round() as usize;
+            }
+        }
+
+        self.top = d.line_start(self.top.min(len));
+        self.clamp_top(d, o.max_top);
+
+        // ---- mouse click / drag selection ----
+        let lines = visible_lines(d, self.top, rows);
+        let on_sb = ctx.input(|i| i.pointer.press_origin()).is_some_and(|p| sb_rect.contains(p) || hb_rect.contains(p));
+        if !on_sb && (resp.is_pointer_button_down_on() || resp.drag_started()) {
+            if let Some(p) = resp.interact_pointer_pos() {
+                out.pointer = true;
+                let pressed = ctx.input(|i| i.pointer.primary_pressed());
+                let shift = ctx.input(|i| i.modifiers.shift);
+                // Auto-scroll when dragging past the top / bottom edge
+                if !pressed && p.y < rect.top() {
+                    self.top = d.move_lines(self.top, -1);
+                    ctx.request_repaint();
+                } else if !pressed && p.y > rect.bottom() {
+                    self.top = d.move_lines(self.top, 1);
+                    ctx.request_repaint();
+                }
+                let lines = visible_lines(d, self.top, rows);
+                let off = pos_to_offset(d, &lines, p, rect.top(), text_rect.left(), line_h, char_w, self.col_off);
+                d.set_cursor(off, !pressed || shift);
+                d.want_col = None;
+                d.break_undo_group();
+                self.follow = 1;
+            }
+        }
+        if resp.double_clicked() {
+            select_word(d);
+        }
+
+        // ---- keep the cursor visible ----
+        match std::mem::take(&mut self.follow) {
+            0 => {}
+            mode => {
+                let cls = d.line_start(d.cursor);
+                if mode == 2 {
+                    if !lines.contains(&cls) || lines.len() < rows {
+                        self.top = d.move_lines(cls, -(rows as i64 / 3));
+                    }
+                } else if cls < self.top {
+                    self.top = cls;
+                } else if !visible_lines(d, self.top, rows).contains(&cls) {
+                    self.top = d.move_lines(cls, -(rows as i64 - 1));
+                }
+                let cx = d.col_of(cls, d.cursor) + self.preedit.chars().count() * 2;
+                let margin = (self.cols / 6).min(8);
+                if cx < self.col_off + margin.min(self.col_off) {
+                    self.col_off = cx.saturating_sub(margin);
+                } else if cx + margin >= self.col_off + self.cols {
+                    self.col_off = cx + margin + 1 - self.cols.min(cx + margin + 1);
+                }
+            }
+        }
+
+        self.clamp_top(d, o.max_top);
+
+        // ---- drawing ----
+        let lines = visible_lines(d, self.top, rows);
+        let first_line = d.buf.line_of(self.top);
+        let cls = d.line_start(d.cursor);
+        let sel = d.selection();
+        let text_color = visuals.text_color();
+        let weak = visuals.weak_text_color();
+        let sel_color = visuals.selection.bg_fill;
+        let col_x = |col: usize| text_rect.left() + (col as f32 - self.col_off as f32) * char_w;
+        let row_rect = |y: f32| Rect::from_min_size(pos2(text_rect.left(), y), vec2(text_rect.width(), line_h));
+
+        if gutter_w > 0.0 {
+            painter.rect_filled(
+                Rect::from_min_max(rect.left_top(), pos2(rect.left() + gutter_w, rect.bottom())),
+                0.0,
+                visuals.faint_bg_color,
+            );
+        }
+        let text_painter = painter.with_clip_rect(text_rect);
+        let mut cursor_pos = None;
+        for (r, &ls) in lines.iter().enumerate() {
+            let y = rect.top() + r as f32 * line_h;
+            let le = d.line_end(ls);
+            let line_no = first_line.map(|fl| fl + r as u64);
+            let deco = o.decor.zip(line_no).and_then(|(dc, n)| dc.line(n));
+            if let Some(dc) = &deco {
+                text_painter.rect_filled(row_rect(y), 0.0, dc.bg);
+            } else if ls == cls {
+                text_painter.rect_filled(row_rect(y), 0.0, visuals.faint_bg_color);
+            }
+            // Width for the horizontal scrollbar; very long lines are estimated by byte count
+            let w = if le - ls <= 65536 { d.col_of(ls, le) } else { (le - ls) as usize };
+            self.hmax = self.hmax.max(w + 1);
+            // Bytes of this line within the visible range (shared by highlight and text)
+            let need = ((self.col_off + self.cols) as u64 * 4 + 16).min(MAX_LINE_READ);
+            let bytes = d.buf.read(ls, le.min(ls + need));
+            // Intra-line differences
+            if let Some(dc) = &deco {
+                for (c0, c1) in span_cols(&bytes, dc.spans) {
+                    let r = Rect::from_min_max(pos2(col_x(c0), y), pos2(col_x(c1), y + line_h));
+                    text_painter.rect_filled(r, 0.0, dc.span_bg);
+                }
+            }
+            // Search highlight (drawn under the selection)
+            if let Some(nd) = o.needle {
+                for (c0, c1) in match_cols(&bytes, nd) {
+                    let r = Rect::from_min_max(pos2(col_x(c0), y), pos2(col_x(c1), y + line_h));
+                    text_painter.rect_filled(r, 2.0, HIGHLIGHT);
+                }
+            }
+            // selection
+            if let Some((s, e)) = sel {
+                let next = d.next_line(ls).unwrap_or(len);
+                if s < next.max(le + 1) && e > ls {
+                    let c0 = if s <= ls { 0 } else { d.col_of(ls, s.min(le)) };
+                    let c1 = if e > le { d.col_of(ls, le) + 1 } else { d.col_of(ls, e) };
+                    let r = Rect::from_min_max(pos2(col_x(c0), y), pos2(col_x(c1), y + line_h));
+                    text_painter.rect_filled(r, 0.0, sel_color);
+                }
+            }
+            // line numbers
+            if let Some(n) = line_no.filter(|_| gutter_w > 0.0) {
+                painter.text(
+                    pos2(rect.left() + gutter_w - PAD_X, y),
+                    Align2::RIGHT_TOP,
+                    (n + 1).to_string(),
+                    font.clone(),
+                    if ls == cls { text_color } else { weak },
+                );
+            }
+            // text
+            let fg = o.decor.zip(line_no).and_then(|(dc, n)| dc.fg(n)).unwrap_or(&[]);
+            paint_line(&text_painter, &bytes, self.col_off, self.cols, text_rect.left(), y, char_w, &font, text_color, weak, fg);
+            if ls == cls {
+                cursor_pos = Some(pos2(col_x(d.col_of(ls, d.cursor)), y));
+            }
+        }
+
+        // Gap markers: above each visible line, and below the last line (insertion at EOF)
+        if let (Some(dc), Some(fl)) = (o.decor, first_line) {
+            for r in 0..=lines.len() {
+                if let Some(c) = dc.gap_above(fl + r as u64) {
+                    let y = rect.top() + r as f32 * line_h;
+                    painter.line_segment([pos2(rect.left(), y), pos2(sb_rect.left(), y)], Stroke::new(2.0, c));
+                }
+            }
+        }
+
+        // Frame of the current difference
+        if let (Some((r, c)), Some(fl)) = (o.decor.and_then(|dc| dc.frame()), first_line) {
+            let y = |l: u64| rect.top() + (l as f32 - fl as f32) * line_h;
+            let fp = painter.with_clip_rect(Rect::from_min_max(rect.left_top(), pos2(sb_rect.left(), rect.bottom())));
+            if r.is_empty() {
+                fp.line_segment([pos2(rect.left(), y(r.start)), pos2(sb_rect.left(), y(r.start))], Stroke::new(3.0, c));
+            } else {
+                let fr = Rect::from_min_max(pos2(rect.left() + 1.0, y(r.start)), pos2(sb_rect.left() - 1.0, y(r.end)));
+                fp.rect_stroke(fr, 0.0, Stroke::new(2.0, c), egui::StrokeKind::Inside);
+            }
+        }
+
+        // Cursor and IME preedit
+        if let Some(mut cp) = cursor_pos {
+            if !self.preedit.is_empty() {
+                let g = text_painter.layout_no_wrap(self.preedit.clone(), font.clone(), text_color);
+                let w = g.size().x;
+                text_painter.rect_filled(Rect::from_min_size(cp, vec2(w, line_h)), 0.0, visuals.extreme_bg_color);
+                text_painter.galley(cp, g, text_color);
+                text_painter.line_segment([pos2(cp.x, cp.y + line_h - 1.0), pos2(cp.x + w, cp.y + line_h - 1.0)], Stroke::new(1.0, text_color));
+                cp.x += w;
+            }
+            if focused {
+                let caret = Rect::from_min_size(cp, vec2(2.0, line_h));
+                text_painter.rect_filled(caret, 0.0, visuals.text_cursor.stroke.color);
+                ctx.output_mut(|o| {
+                    o.ime = Some(egui::output::IMEOutput {
+                        purpose: IMEPurpose::Normal,
+                        rect: text_rect,
+                        cursor_rect: caret,
+                        should_interrupt_composition: false,
+                    })
+                });
+            }
+        }
+
+        // Scrollbar appearance
+        painter.rect_filled(sb_rect, 0.0, visuals.faint_bg_color);
+        if len > 0 {
+            let frac = self.top as f32 / len as f32;
+            let y = sb_rect.top() + frac * (track_h - thumb_h);
+            let thumb = Rect::from_min_size(pos2(sb_rect.left() + 3.0, y), vec2(SCROLLBAR_W - 6.0, thumb_h));
+            let c = if sb_resp.hovered() || sb_resp.dragged() { visuals.widgets.hovered.bg_fill } else { visuals.widgets.inactive.bg_fill };
+            painter.rect_filled(thumb, 4.0, c);
+        }
+        painter.rect_filled(hb_rect, 0.0, visuals.faint_bg_color);
+        let hrange = self.hmax.max(self.col_off + self.cols).max(1);
+        let x = hb_rect.left() + self.col_off as f32 / hrange.saturating_sub(self.cols).max(1) as f32 * (hb_rect.width() - hthumb_w);
+        let thumb = Rect::from_min_size(pos2(x.min(hb_rect.right() - hthumb_w), hb_rect.top() + 3.0), vec2(hthumb_w, SCROLLBAR_W - 6.0));
+        let c = if hb_resp.hovered() || hb_resp.dragged() { visuals.widgets.hovered.bg_fill } else { visuals.widgets.inactive.bg_fill };
+        painter.rect_filled(thumb, 4.0, c);
+        out
+    }
+
+    /// Keep the top line at or above max_top
+    fn clamp_top(&mut self, d: &Doc, max_top: Option<u64>) {
+        if let (Some(max), Some(top)) = (max_top, d.buf.line_of(self.top)) {
+            if top > max {
+                self.scroll_to_line(d, max);
+            }
+        }
+    }
+}
+
+impl App {
+    /// Main editor (normal mode)
+    pub(super) fn editor(&mut self, ui: &mut egui::Ui) {
+        let Some(d) = self.doc.as_mut() else {
+            let rect = ui.available_rect_before_wrap();
+            ui.allocate_rect(rect, Sense::hover());
+            let painter = ui.painter_at(rect);
+            painter.rect_filled(rect, 0.0, ui.visuals().extreme_bg_color);
+            painter.text(rect.center(), Align2::CENTER_CENTER, "拖放檔案到這裡，或按 Ctrl+O 開啟", FontId::proportional(18.0), ui.visuals().weak_text_color());
+            return;
+        };
+        let needle = if self.highlight { search_needle(d) } else { None };
+        let out = self.view.show(ui, d, &ViewOpts { font_size: self.font_size, needle: needle.as_ref(), decor: None, line_numbers: true, max_top: None });
+        if let Some(m) = out.msg {
+            self.msg = m;
+        }
+    }
+}
+
+/// Search string to highlight (last search; parsed bytes for hex search)
+pub(crate) fn search_needle(d: &Doc) -> Option<Pattern> {
+    if d.last_search.trim().is_empty() {
+        return None;
+    }
+    d.search_pattern().ok().filter(|p| !p.is_empty())
+}
+
+/// Display column ranges [start, end) of all matches in (the visible part of) a line. Walks the line's bytes once
+fn match_cols(bytes: &[u8], needle: &Pattern) -> Vec<(usize, usize)> {
+    let n = needle.len();
+    let ranges: Vec<_> = needle.find_iter(bytes).into_iter().map(|s| s..s + n).collect();
+    span_cols(bytes, &ranges)
+}
+
+/// Display column ranges of byte ranges within a line; ranges past the read bytes are clipped
+fn span_cols(bytes: &[u8], ranges: &[std::ops::Range<usize>]) -> Vec<(usize, usize)> {
+    if ranges.is_empty() {
+        return Vec::new();
+    }
+    let mut pts: Vec<usize> = ranges.iter().flat_map(|r| [r.start.min(bytes.len()), r.end.min(bytes.len())]).collect();
+    pts.sort_unstable();
+    pts.dedup();
+    let mut cols = Vec::with_capacity(pts.len());
+    let (mut col, mut i) = (0, 0);
+    for &p in &pts {
+        while i < p {
+            let (c, l) = decode(bytes, i);
+            col += char_width(c, col);
+            i += l;
+        }
+        cols.push(col);
+    }
+    let col_at = |p: usize| cols[pts.binary_search(&p.min(bytes.len())).unwrap()];
+    ranges.iter().map(|r| (col_at(r.start), col_at(r.end))).filter(|(a, b)| a < b).collect()
+}
+
+/// Handle editor keys; returns true if the cursor or content changed
+fn handle_key(d: &mut Doc, key: Key, m: Modifiers, rows: usize, top: &mut u64) -> bool {
+    let (shift, cmd) = (m.shift, m.command);
+    let page = rows.saturating_sub(1).max(1) as i64;
+    if !matches!(key, Key::ArrowUp | Key::ArrowDown | Key::PageUp | Key::PageDown) {
+        d.want_col = None;
+    }
+    match key {
+        Key::ArrowLeft => match d.selection() {
+            Some((s, _)) if !shift => d.set_cursor(s, false),
+            _ => d.set_cursor(d.prev_char(d.cursor), shift),
+        },
+        Key::ArrowRight => match d.selection() {
+            Some((_, e)) if !shift => d.set_cursor(e, false),
+            _ => d.set_cursor(d.next_char(d.cursor), shift),
+        },
+        Key::ArrowUp => d.move_vert(-1, shift),
+        Key::ArrowDown => d.move_vert(1, shift),
+        Key::PageUp => {
+            d.move_vert(-page, shift);
+            *top = d.move_lines(*top, -page);
+        }
+        Key::PageDown => {
+            d.move_vert(page, shift);
+            *top = d.move_lines(*top, page);
+        }
+        Key::Home if cmd => d.set_cursor(0, shift),
+        Key::End if cmd => d.set_cursor(d.buf.len(), shift),
+        Key::Home => d.set_cursor(d.line_start(d.cursor), shift),
+        Key::End => d.set_cursor(d.line_end(d.cursor), shift),
+        Key::Backspace => d.backspace(),
+        Key::Delete => d.delete_forward(),
+        Key::Enter => d.insert_newline(),
+        Key::Tab if !cmd => d.insert(b"\t"),
+        Key::A if cmd => d.select_all(),
+        Key::Z if cmd && shift => {
+            d.redo();
+        }
+        Key::Z if cmd => {
+            d.undo();
+        }
+        Key::Y if cmd => {
+            d.redo();
+        }
+        Key::Escape => d.anchor = None,
+        _ => return false,
+    }
+    true
+}
+
+/// Line start offsets of up to rows lines from top
+fn visible_lines(d: &Doc, top: u64, rows: usize) -> Vec<u64> {
+    let mut v = Vec::with_capacity(rows);
+    let mut off = Some(top);
+    while let Some(ls) = off {
+        if v.len() >= rows {
+            break;
+        }
+        v.push(ls);
+        off = d.next_line(ls);
+    }
+    v
+}
+
+#[allow(clippy::too_many_arguments)]
+fn pos_to_offset(d: &Doc, lines: &[u64], p: Pos2, top_y: f32, text_x: f32, line_h: f32, char_w: f32, col_off: usize) -> u64 {
+    if p.y < top_y {
+        return lines.first().copied().map_or(0, |ls| d.offset_at_col(ls, 0));
+    }
+    let row = ((p.y - top_y) / line_h).floor() as usize;
+    let Some(&ls) = lines.get(row).or(lines.last()) else { return 0 };
+    if row >= lines.len() && d.next_line(ls).is_none() {
+        return d.buf.len();
+    }
+    let col = ((p.x - text_x) / char_w + 0.5).max(0.0) as usize + col_off;
+    d.offset_at_col(ls, col)
+}
+
+/// Double click: select the word under the cursor (alphanumerics/underscore, or a run of non-ASCII chars)
+fn select_word(d: &mut Doc) {
+    let ls = d.line_start(d.cursor);
+    let le = d.line_end(d.cursor);
+    let a = ls.max(d.cursor.saturating_sub(4096));
+    let bytes = d.buf.read(a, le.min(d.cursor + 4096));
+    let class = |c: Option<char>| match c {
+        Some(c) if c.is_alphanumeric() && c.is_ascii() || c == '_' => 1,
+        Some(c) if c.is_whitespace() => 0,
+        Some(c) if !c.is_ascii() && c.is_alphanumeric() => 3,
+        _ => 2,
+    };
+    // split into chars
+    let mut chars = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        let (c, l) = decode(&bytes, i);
+        chars.push((a + i as u64, a + (i + l) as u64, class(c)));
+        i += l;
+    }
+    let Some(k) = chars.iter().position(|&(s, e, _)| s <= d.cursor && d.cursor < e).or(chars.len().checked_sub(1)) else { return };
+    let cl = chars[k].2;
+    let mut s = k;
+    while s > 0 && chars[s - 1].2 == cl {
+        s -= 1;
+    }
+    let mut e = k;
+    while e + 1 < chars.len() && chars[e + 1].2 == cl {
+        e += 1;
+    }
+    d.anchor = Some(chars[s].0);
+    d.cursor = chars[e].1;
+}
+
+/// Draw a line: ASCII runs are drawn together, other chars one by one on the column grid so they match the cursor position
+#[allow(clippy::too_many_arguments)]
+fn paint_line(
+    p: &egui::Painter,
+    bytes: &[u8],
+    col_off: usize,
+    cols: usize,
+    x0: f32,
+    y: f32,
+    char_w: f32,
+    font: &FontId,
+    color: Color32,
+    weak: Color32,
+    fg: &[(std::ops::Range<usize>, Color32)],
+) {
+    let end = col_off + cols + 1;
+    let mut run = String::new();
+    let mut run_col = 0;
+    let mut run_color = color;
+    let flush = |run: &mut String, run_col: usize, run_color: Color32| {
+        if !run.is_empty() {
+            let x = x0 + (run_col - col_off) as f32 * char_w;
+            p.text(pos2(x, y), Align2::LEFT_TOP, std::mem::take(run), font.clone(), run_color);
+        }
+    };
+    // Color of the byte at i (fg ranges are sorted; k only moves forward)
+    let mut k = 0;
+    let mut color_at = |i: usize| {
+        while k < fg.len() && fg[k].0.end <= i {
+            k += 1;
+        }
+        fg.get(k).filter(|(r, _)| r.start <= i).map_or(color, |(_, c)| *c)
+    };
+    let (mut col, mut i) = (0, 0);
+    while i < bytes.len() && col < end {
+        let (c, l) = decode(bytes, i);
+        let cw = char_width(c, col);
+        let color = color_at(i);
+        if col >= col_off {
+            match c {
+                Some(ch) if ch.is_ascii() && !ch.is_control() => {
+                    if run.is_empty() || run_color != color {
+                        flush(&mut run, run_col, run_color);
+                        run_col = col;
+                        run_color = color;
+                    }
+                    run.push(ch);
+                }
+                Some('\t') => flush(&mut run, run_col, run_color),
+                other => {
+                    flush(&mut run, run_col, run_color);
+                    let x = x0 + (col - col_off) as f32 * char_w;
+                    match other {
+                        Some(ch) if !ch.is_control() => {
+                            p.text(pos2(x, y), Align2::LEFT_TOP, ch.to_string(), font.clone(), color);
+                        }
+                        _ => {
+                            p.text(pos2(x, y), Align2::LEFT_TOP, "·", font.clone(), weak);
+                        }
+                    }
+                }
+            }
+        }
+        col += cw;
+        i += l;
+    }
+    flush(&mut run, run_col, run_color);
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::core::pattern::Pattern;
+
+    fn match_cols(bytes: &[u8], needle: &[u8]) -> Vec<(usize, usize)> {
+        super::match_cols(bytes, &Pattern::exact(needle))
+    }
+
+    #[test]
+    fn match_cols_handles_wide_chars_tabs_and_overlap() {
+        assert_eq!(match_cols(b"ab KEY cd KEY", b"KEY"), vec![(3, 6), (10, 13)]);
+        // CJK takes 2 columns
+        assert_eq!(match_cols("中文KEY".as_bytes(), b"KEY"), vec![(4, 7)]);
+        assert_eq!(match_cols("中文測試中文".as_bytes(), "中文".as_bytes()), vec![(0, 4), (8, 12)]);
+        // Tab aligns to 4 columns
+        assert_eq!(match_cols(b"a\tKEY", b"KEY"), vec![(4, 7)]);
+        // Overlapping matches: take non-overlapping ones, like Notepad++
+        assert_eq!(match_cols(b"aaaa", b"aa"), vec![(0, 2), (2, 4)]);
+        assert!(match_cols(b"nothing", b"KEY").is_empty());
+        // case-insensitive
+        assert_eq!(super::match_cols("中Key kEY".as_bytes(), &Pattern::new(b"KEY", false)), vec![(2, 5), (6, 9)]);
+    }
+}

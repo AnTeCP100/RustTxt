@@ -1,6 +1,6 @@
-//! 終端機 UI：以 byte 位移定位視窗，不需等待行索引即可捲動/編輯。
+//! Terminal UI: the view is positioned by byte offset, so scrolling/editing works before the line index is ready.
 
-use crate::doc::{char_width, decode, human, Doc, MAX_LINE_READ};
+use crate::core::doc::{char_width, decode, human, Doc, MAX_LINE_READ};
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use crossterm::style::{Attribute, Print, SetAttribute};
 use crossterm::terminal::{self, Clear, ClearType, EnterAlternateScreen, LeaveAlternateScreen};
@@ -51,7 +51,7 @@ impl Editor {
         self.h.saturating_sub(1).max(1)
     }
 
-    // ---------- 捲動與繪製 ----------
+    // ---------- scrolling and drawing ----------
 
     fn scroll(&mut self) {
         let d = &self.doc;
@@ -156,7 +156,7 @@ impl Editor {
             }
         }
 
-        // 狀態列
+        // status bar
         let (text, prompt_x) = if let Some((kind, input)) = &self.prompt {
             let label = match kind {
                 PromptKind::Find => "搜尋",
@@ -201,7 +201,7 @@ impl Editor {
         out.flush()
     }
 
-    // ---------- 指令 ----------
+    // ---------- commands ----------
 
     fn center_on_cursor(&mut self) {
         let cls = self.doc.line_start(self.doc.cursor);
@@ -221,7 +221,7 @@ impl Editor {
     fn show_find(&mut self, r: Result<String, String>) {
         match r {
             Ok(m) => {
-                // 終端機版不顯示選取：游標放在符合處開頭
+                // No selection display in the terminal: put the cursor at the start of the match
                 if let Some((s, _)) = self.doc.selection() {
                     self.doc.set_cursor(s, false);
                 }
@@ -264,7 +264,7 @@ impl Editor {
         }
     }
 
-    /// 回傳 true 表示離開
+    /// Returns true to quit
     fn handle_key(&mut self, k: KeyEvent) -> bool {
         if self.prompt.is_some() {
             self.handle_prompt(k);
@@ -350,7 +350,7 @@ impl Editor {
             if !event::poll(timeout)? {
                 continue;
             }
-            // 一次處理所有待處理事件後再重繪（按鍵連發時更順暢）
+            // Handle all pending events before redrawing (smoother key repeat)
             loop {
                 if let Event::Key(k) = event::read()? {
                     if k.kind != KeyEventKind::Release && self.handle_key(k) {

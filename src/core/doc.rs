@@ -1,19 +1,19 @@
-//! 與介面無關的編輯邏輯：游標、選取、行列幾何、編輯、搜尋、跳行。
-//! 終端機版 (editor.rs) 與圖形版 (gui.rs) 共用。
+//! UI-independent editing logic: cursor, selection, line/column geometry, editing, search, goto.
+//! Shared by the terminal UI (tui) and the GUI (gui).
 
-use crate::buffer::{Buffer, CommitError, Written};
-use crate::fsutil::Backup;
-use crate::pattern::Pattern;
-use crate::save::SaveJob;
+use crate::core::buffer::{Buffer, CommitError, Written};
+use crate::core::fsutil::Backup;
+use crate::core::pattern::Pattern;
+use crate::core::save::SaveJob;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 use unicode_width::UnicodeWidthChar;
 
 pub const TAB: usize = 4;
-/// 單行最多讀取的位元組數（避免超長單行拖慢）
+/// Max bytes read for a single line (keeps very long lines fast)
 pub const MAX_LINE_READ: u64 = 4 << 20;
-/// 複製/剪下到剪貼簿的上限
+/// Clipboard limit for copy / cut
 pub const MAX_CLIPBOARD: u64 = 64 << 20;
 
 #[derive(PartialEq, Clone, Copy)]
@@ -24,7 +24,7 @@ enum EditKind {
     Overwrite,
 }
 
-/// 解析十六進位字串（可含空白，例如 "4A 6F 0d0a"）
+/// Parse a hex string (spaces allowed, e.g. "4A 6F 0d0a")
 pub fn parse_hex(s: &str) -> Result<Vec<u8>, String> {
     let digits: Vec<u8> = s
         .chars()
@@ -37,7 +37,7 @@ pub fn parse_hex(s: &str) -> Result<Vec<u8>, String> {
     Ok(digits.chunks(2).map(|p| p[0] << 4 | p[1]).collect())
 }
 
-/// 把位元組轉成 "4A 6F 68" 形式
+/// Format bytes as "4A 6F 68"
 pub fn to_hex(bytes: &[u8]) -> String {
     let mut s = String::with_capacity(bytes.len() * 3);
     for (i, b) in bytes.iter().enumerate() {
@@ -49,7 +49,7 @@ pub fn to_hex(bytes: &[u8]) -> String {
     s
 }
 
-/// 解碼 b[i..] 的一個 UTF-8 字元；無效位元組回傳 (None, 1)。
+/// Decode one UTF-8 char at b[i..]; invalid bytes return (None, 1).
 pub fn decode(b: &[u8], i: usize) -> (Option<char>, usize) {
     let lead = b[i];
     let l = match lead {
@@ -67,7 +67,7 @@ pub fn decode(b: &[u8], i: usize) -> (Option<char>, usize) {
     (None, 1)
 }
 
-/// 字元佔用的欄數（Tab 依目前欄位對齊）
+/// Columns taken by a char (Tab aligns to the current column)
 pub fn char_width(c: Option<char>, col: usize) -> usize {
     match c {
         Some('\t') => TAB - col % TAB,
@@ -93,17 +93,17 @@ pub struct Doc {
     pub path: PathBuf,
     pub name: String,
     pub cursor: u64,
-    /// 選取的另一端；None 表示沒有選取
+    /// Other end of the selection; None means no selection
     pub anchor: Option<u64>,
     pub want_col: Option<usize>,
     pub last_search: String,
-    /// last_search 是十六進位位元組（如 "FF D8"）而非文字
+    /// last_search holds hex bytes (e.g. "FF D8") rather than text
     pub search_hex: bool,
-    /// 搜尋時大小寫需一致（預設不分大小寫，只影響英文字母；十六進位搜尋一律完全相同）
+    /// Case-sensitive search (default insensitive, ASCII letters only; hex search is always exact)
     pub match_case: bool,
-    /// 二進位模式：游標移動與刪除以單一位元組為單位（不理會 UTF-8 / CRLF）
+    /// Binary mode: cursor movement and deletion work per byte (ignoring UTF-8 / CRLF)
     pub raw: bool,
-    /// 唯讀（背景存檔期間）：所有編輯方法都不做事
+    /// Read-only (during background save): all editing methods do nothing
     pub read_only: bool,
     pub newline: &'static [u8],
     last_edit: EditKind,
@@ -112,7 +112,11 @@ pub struct Doc {
 
 impl Doc {
     pub fn open(path: &Path) -> io::Result<Self> {
-        let buf = Buffer::open(path)?;
+        Ok(Doc::from_buffer(Buffer::open(path)?, path))
+    }
+
+    /// Wrap an already loaded buffer (compare mode: in-memory decoded text)
+    pub fn from_buffer(buf: Buffer, path: &Path) -> Self {
         let head = buf.read(0, 1 << 16);
         let newline: &'static [u8] = match memchr::memchr(b'\n', &head) {
             Some(p) if p > 0 && head[p - 1] == b'\r' => b"\r\n",
@@ -121,7 +125,7 @@ impl Doc {
             None => b"\n",
         };
         let path = path.to_path_buf();
-        Ok(Doc {
+        Doc {
             name: file_name(&path),
             buf,
             path,
@@ -136,21 +140,21 @@ impl Doc {
             newline,
             last_edit: EditKind::None,
             last_edit_pos: 0,
-        })
+        }
     }
 
-    /// 檔案開頭 64 KB 內含有 NUL 位元組時，視為二進位檔
+    /// Treated as binary if the first 64 KB contain a NUL byte
     pub fn looks_binary(&self) -> bool {
         memchr::memchr(0, &self.buf.read(0, 1 << 16)).is_some()
     }
 
-    // ---------- 行與字元的幾何 ----------
+    // ---------- line and char geometry ----------
 
     pub fn line_start(&self, off: u64) -> u64 {
         self.buf.rfind_byte(b'\n', off).map_or(0, |p| p + 1)
     }
 
-    /// 行內容的結尾（不含 \r\n / \n）
+    /// End of line content (excluding \r\n / \n)
     pub fn line_end(&self, off: u64) -> u64 {
         match self.buf.find_byte(b'\n', off) {
             Some(nl) if nl > off && self.buf.byte_at(nl - 1) == Some(b'\r') => nl - 1,
@@ -182,7 +186,7 @@ impl Doc {
         ls
     }
 
-    /// 從行首 ls 到 off 的顯示欄數
+    /// Display columns from line start ls to off
     pub fn col_of(&self, ls: u64, off: u64) -> usize {
         let bytes = self.buf.read(ls.max(off.saturating_sub(MAX_LINE_READ)), off);
         let (mut col, mut i) = (0, 0);
@@ -194,7 +198,7 @@ impl Doc {
         col
     }
 
-    /// 行首 ls 這一行中，顯示欄位 want 對應的位移（落在字元中間時取左邊）
+    /// Offset of display column want in the line starting at ls (left side when inside a char)
     pub fn offset_at_col(&self, ls: u64, want: usize) -> u64 {
         let le = self.line_end(ls);
         let bytes = self.buf.read(ls, le.min(ls + ((want as u64 + 1) * 16).min(MAX_LINE_READ)));
@@ -244,9 +248,9 @@ impl Doc {
         off + decode(&bytes, 0).1 as u64
     }
 
-    // ---------- 游標與選取 ----------
+    // ---------- cursor and selection ----------
 
-    /// 移動游標；extend 為 true 時延伸選取範圍
+    /// Move the cursor; extend the selection when extend is true
     pub fn set_cursor(&mut self, pos: u64, extend: bool) {
         let pos = pos.min(self.buf.len());
         if extend {
@@ -262,7 +266,7 @@ impl Doc {
         }
     }
 
-    /// 目前選取範圍 [a, b)；沒有選取或範圍為空時回傳 None
+    /// Current selection [a, b); None if there is no selection or it is empty
     pub fn selection(&self) -> Option<(u64, u64)> {
         let a = self.anchor?;
         let (s, e) = if a < self.cursor { (a, self.cursor) } else { (self.cursor, a) };
@@ -274,7 +278,7 @@ impl Doc {
         self.cursor = self.buf.len();
     }
 
-    /// 選取的文字（超過 MAX_CLIPBOARD 時回傳 Err）
+    /// Selected text (Err if larger than MAX_CLIPBOARD)
     pub fn selected_text(&self) -> Option<Result<String, String>> {
         let (s, e) = self.selection()?;
         if e - s > MAX_CLIPBOARD {
@@ -292,7 +296,7 @@ impl Doc {
         self.want_col = Some(want);
     }
 
-    // ---------- 編輯 ----------
+    // ---------- editing ----------
 
     fn begin_edit(&mut self, kind: EditKind) {
         if self.last_edit != kind || self.cursor != self.last_edit_pos {
@@ -301,12 +305,12 @@ impl Doc {
         self.last_edit = kind;
     }
 
-    /// 結束目前的連續編輯（下一個編輯會建立新的復原點）
+    /// End the current edit group (the next edit creates a new undo point)
     pub fn break_undo_group(&mut self) {
         self.last_edit = EditKind::None;
     }
 
-    /// 刪除選取範圍；有刪除時回傳 true
+    /// Delete the selection; returns true if something was deleted
     pub fn delete_selection(&mut self) -> bool {
         if self.read_only { return false; }
         let Some((s, e)) = self.selection() else {
@@ -324,7 +328,7 @@ impl Doc {
     pub fn insert(&mut self, text: &[u8]) {
         if self.read_only { return; }
         if self.delete_selection() {
-            // 與刪除選取合為同一個復原點
+            // Same undo point as deleting the selection
             self.last_edit = EditKind::Insert;
             self.last_edit_pos = self.cursor;
         }
@@ -337,8 +341,8 @@ impl Doc {
         self.last_edit_pos = self.cursor;
     }
 
-    /// 覆寫：以 bytes 取代游標處的位元組（超出檔尾的部分直接附加）。
-    /// 有選取時從選取起點開始覆寫。advance 為 true 時游標移到覆寫內容之後。
+    /// Overwrite: replace bytes at the cursor with bytes (past EOF is appended).
+    /// With a selection, overwrite starts at the selection start. If advance, the cursor moves past the written bytes.
     pub fn overwrite(&mut self, bytes: &[u8], advance: bool) {
         if self.read_only { return; }
         if bytes.is_empty() {
@@ -359,7 +363,7 @@ impl Doc {
         self.last_edit_pos = self.cursor;
     }
 
-    /// 選取範圍的原始位元組（超過 limit 時回傳 Err）
+    /// Raw bytes of the selection (Err if larger than limit)
     pub fn selected_bytes(&self, limit: u64) -> Option<Result<Vec<u8>, String>> {
         let (s, e) = self.selection()?;
         if e - s > limit {
@@ -423,19 +427,19 @@ impl Doc {
         }
     }
 
-    // ---------- 搜尋 / 跳行 / 存檔 ----------
+    // ---------- search / goto / save ----------
 
-    /// 搜尋 last_search；找到時選取結果並回傳狀態訊息
+    /// Search last_search; on a match, select it and return a status message
     pub fn find_next(&mut self, include_cursor: bool) -> Result<String, String> {
         self.find_dir(true, include_cursor)
     }
 
-    /// 向上搜尋 last_search（從目前選取/游標往前找，到檔頭後從檔尾繼續）
+    /// Search last_search upward (from the selection/cursor backwards, wrapping from EOF)
     pub fn find_prev(&mut self) -> Result<String, String> {
         self.find_dir(false, false)
     }
 
-    /// 目前的搜尋條件（十六進位一律大小寫需一致）
+    /// Current search pattern (hex is always exact)
     pub fn search_pattern(&self) -> Result<Pattern, String> {
         if self.search_hex {
             Ok(Pattern::exact(&parse_hex(&self.last_search)?))
@@ -451,17 +455,17 @@ impl Doc {
         let needle = self.search_pattern()?;
         let t = Instant::now();
         let base = self.selection().map_or(self.cursor, |(s, _)| s);
-        // 繞回時只搜尋第一輪沒掃過的範圍，找不到時整份檔案只掃一次
+        // When wrapping, search only the range the first pass skipped, so a miss scans the file once
         let n = needle.len() as u64;
         let (hit, wrapped) = if forward {
-            // 第一輪：起點 >= from；第二輪：起點 < from
+            // First pass: start >= from; second pass: start < from
             let from = if include_cursor { base } else { base + 1 };
             match self.buf.find_pat(&needle, from, u64::MAX) {
                 Some(p) => (Some(p), false),
                 None => (self.buf.find_pat(&needle, 0, from + n - 1), true),
             }
         } else {
-            // 第一輪：起點 < base；第二輪：起點 >= base
+            // First pass: start < base; second pass: start >= base
             match self.buf.rfind_pat(&needle, 0, base + n - 1) {
                 Some(p) => (Some(p), false),
                 None => (self.buf.rfind_pat(&needle, base, self.buf.len()), true),
@@ -487,7 +491,7 @@ impl Doc {
         }
     }
 
-    /// 跳到行號（1-based）或百分比（如 "50%"）
+    /// Go to a line number (1-based) or percentage (e.g. "50%")
     pub fn goto(&mut self, input: &str) -> Result<(), String> {
         let s = input.trim();
         let target = if let Some(p) = s.strip_suffix('%') {
@@ -505,7 +509,7 @@ impl Doc {
         Ok(())
     }
 
-    /// 二進位模式跳轉：位移（十進位、0x 開頭為十六進位）或百分比
+    /// Binary-mode goto: offset (decimal, 0x prefix for hex) or percentage
     pub fn goto_offset(&mut self, input: &str) -> Result<(), String> {
         let s = input.trim();
         let len = self.buf.len();
@@ -522,7 +526,7 @@ impl Doc {
         Ok(())
     }
 
-    /// 開始背景存檔；path 為 None 時存回原檔。存檔期間文件唯讀，結束後呼叫 finish_save
+    /// Start a background save; path None saves to the original. Read-only while saving; call finish_save afterwards
     pub fn start_save(&mut self, path: Option<&Path>) -> SaveJob {
         let path = path.map_or_else(|| self.path.clone(), Path::to_path_buf);
         self.read_only = true;
@@ -530,8 +534,8 @@ impl Doc {
         SaveJob::spawn(self.buf.snapshot(), path)
     }
 
-    /// 背景寫入結束後取代原檔（主執行緒）。呼叫前必須先釋放其他持有舊檔 mmap 的快照。
-    /// `ignore_merge`：無法保留原檔屬性時仍然取代（使用者確認後重試用）
+    /// Replace the original after the background write (main thread). Other snapshots holding the old mmap must be dropped first.
+    /// `ignore_merge`: replace even if the original's attributes cannot be kept (retry after user confirmation)
     pub fn finish_save(&mut self, r: io::Result<Written>, started: Instant, ignore_merge: bool) -> Result<String, SaveFail> {
         self.read_only = false;
         let fail = |msg: String| SaveFail { msg, retry: None };
@@ -562,7 +566,7 @@ impl Doc {
         }
     }
 
-    /// 存檔（同步，終端機版使用）；path 為 None 時存回原檔
+    /// Save synchronously (terminal UI); path None saves to the original
     pub fn save(&mut self, path: Option<&Path>) -> Result<String, String> {
         let t = Instant::now();
         let path = path.map_or_else(|| self.path.clone(), Path::to_path_buf);
@@ -578,11 +582,11 @@ impl Doc {
     }
 }
 
-/// 存檔失敗
+/// Save failure
 pub struct SaveFail {
     pub msg: String,
-    /// 可能只是無法保留原檔屬性：已寫好的暫存檔，詢問使用者後可用 ignore_merge 重試；
-    /// 不重試時要呼叫 `Written::discard`
+    /// Possibly only the attributes could not be kept: the tmp file is written, retry with ignore_merge after asking;
+    /// call `Written::discard` if not retrying
     pub retry: Option<Written>,
 }
 
@@ -623,13 +627,13 @@ mod tests {
         assert_eq!(d.buf.read(0, 10), b"\x00\xAA\xBB\x03");
         d.set_cursor(4, false);
         d.break_undo_group();
-        d.overwrite(&[0xCC, 0xDD], true); // 檔尾附加
+        d.overwrite(&[0xCC, 0xDD], true); // append at EOF
         assert_eq!(d.buf.read(0, 10), b"\x00\xAA\xBB\x03\xCC\xDD");
         assert!(d.undo());
         assert_eq!(d.buf.read(0, 10), b"\x00\xAA\xBB\x03");
-        assert!(d.undo()); // 連續覆寫是同一個復原點
+        assert!(d.undo()); // consecutive overwrites share one undo point
         assert_eq!(d.buf.read(0, 10), b"\x00\x01\x02\x03");
-        // raw 模式下 CRLF 不視為一個字元
+        // In raw mode CRLF is not one char
         let mut t = doc_with("crlf.txt", b"a\r\nb");
         t.raw = true;
         assert_eq!(t.next_char(1), 2);
@@ -639,16 +643,16 @@ mod tests {
     fn find_wraps_without_rescanning() {
         let mut d = doc_with("wrap.txt", b"xx abc yy abc zz");
         d.last_search = "abc".into();
-        // 向下：從第二個 abc 之後找，繞回找到第一個
+        // Down: search after the second abc, wrap to find the first
         d.set_cursor(12, false);
         let m = d.find_next(false).unwrap();
         assert_eq!(d.selection(), Some((3, 6)));
         assert!(m.contains("檔頭"));
-        // 向上：從第一個 abc 往前找，繞回找到最後一個
+        // Up: search before the first abc, wrap to find the last
         let m = d.find_prev().unwrap();
         assert_eq!(d.selection(), Some((10, 13)));
         assert!(m.contains("檔尾"));
-        // 只有一處時，繞回仍能找到它自己
+        // With a single match, wrapping finds itself
         let mut one = doc_with("one.txt", b"--abc--");
         one.last_search = "abc".into();
         one.set_cursor(0, false);
@@ -658,7 +662,7 @@ mod tests {
         assert_eq!(one.selection(), Some((2, 5)));
         one.find_prev().unwrap();
         assert_eq!(one.selection(), Some((2, 5)));
-        // 找不到
+        // not found
         one.last_search = "zzz".into();
         assert!(one.find_next(false).is_err());
         assert!(one.find_prev().is_err());
