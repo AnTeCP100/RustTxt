@@ -6,6 +6,8 @@ use super::widgets::HIGHLIGHT;
 
 const SCROLLBAR_W: f32 = 14.0;
 const PAD_X: f32 = 6.0;
+/// Width of the line-select strip at the left edge
+const SEL_STRIP_W: f32 = 8.0;
 
 fn normalize_newlines(s: &str, nl: &[u8]) -> Vec<u8> {
     let s = s.replace("\r\n", "\n");
@@ -32,6 +34,8 @@ pub(crate) struct TextView {
     pub line_h: f32,
     /// Widest line seen so far (columns): range of the horizontal scrollbar
     hmax: usize,
+    /// Line start where a gutter selection started (line-select drag)
+    line_anchor: u64,
 }
 
 /// Background and intra-line ranges for one line
@@ -77,7 +81,7 @@ pub(crate) struct ViewOut {
 
 impl Default for TextView {
     fn default() -> Self {
-        TextView { top: 0, col_off: 0, rows: 30, cols: 80, follow: 0, focus: false, wheel_acc: 0.0, preedit: String::new(), rect: Rect::NOTHING, line_h: 16.0, hmax: 0 }
+        TextView { top: 0, col_off: 0, rows: 30, cols: 80, follow: 0, focus: false, wheel_acc: 0.0, preedit: String::new(), rect: Rect::NOTHING, line_h: 16.0, hmax: 0, line_anchor: 0 }
     }
 }
 
@@ -118,7 +122,8 @@ impl TextView {
         let font = FontId::monospace(o.font_size);
         let (char_w, line_h) = ctx.fonts_mut(|f| (f.glyph_width(&font, '0'), f.row_height(&font)));
         let digits = if o.line_numbers { d.buf.line_count().map_or(0, |n| n.to_string().len().max(3)) } else { 0 };
-        let gutter_w = if digits > 0 { digits as f32 * char_w + 2.0 * PAD_X } else { 0.0 };
+        let num_w = if digits > 0 { digits as f32 * char_w + 2.0 * PAD_X } else { 0.0 };
+        let gutter_w = SEL_STRIP_W + num_w;
         // Horizontal scrollbar along the bottom; the text area ends above it
         let hb_rect = Rect::from_min_max(pos2(rect.left() + gutter_w, rect.bottom() - SCROLLBAR_W), pos2(rect.right() - SCROLLBAR_W, rect.bottom()));
         let rect = Rect::from_min_max(rect.left_top(), pos2(rect.right(), hb_rect.top()));
@@ -236,8 +241,37 @@ impl TextView {
 
         // ---- mouse click / drag selection ----
         let lines = visible_lines(d, self.top, rows);
-        let on_sb = ctx.input(|i| i.pointer.press_origin()).is_some_and(|p| sb_rect.contains(p) || hb_rect.contains(p));
-        if !on_sb && (resp.is_pointer_button_down_on() || resp.drag_started()) {
+        let press_origin = ctx.input(|i| i.pointer.press_origin());
+        let on_sb = press_origin.is_some_and(|p| sb_rect.contains(p) || hb_rect.contains(p));
+        let gutter_rect = Rect::from_min_max(rect.left_top(), pos2(rect.left() + gutter_w, rect.bottom()));
+        let on_gutter = press_origin.is_some_and(|p| gutter_rect.contains(p));
+        if on_gutter && (resp.is_pointer_button_down_on() || resp.drag_started()) {
+            // Line selection: click selects the line, drag / shift-click extends by whole lines
+            if let Some(p) = resp.interact_pointer_pos() {
+                out.pointer = true;
+                let pressed = ctx.input(|i| i.pointer.primary_pressed());
+                let shift = ctx.input(|i| i.modifiers.shift);
+                if !pressed && p.y < rect.top() {
+                    self.top = d.move_lines(self.top, -1);
+                    ctx.request_repaint();
+                } else if !pressed && p.y > rect.bottom() {
+                    self.top = d.move_lines(self.top, 1);
+                    ctx.request_repaint();
+                }
+                let lines = visible_lines(d, self.top, rows);
+                let line = d.line_start(pos_to_offset(d, &lines, p, rect.top(), text_rect.left(), line_h, char_w, 0));
+                if pressed {
+                    self.line_anchor = if shift { d.line_start(d.anchor.unwrap_or(d.cursor)) } else { line };
+                }
+                let after = |ls: u64| d.next_line(ls).unwrap_or(len);
+                let (a, c) = if line >= self.line_anchor { (self.line_anchor, after(line)) } else { (after(self.line_anchor), line) };
+                d.anchor = Some(a);
+                d.cursor = c;
+                d.want_col = None;
+                d.break_undo_group();
+                self.follow = 1;
+            }
+        } else if !on_sb && (resp.is_pointer_button_down_on() || resp.drag_started()) {
             if let Some(p) = resp.interact_pointer_pos() {
                 out.pointer = true;
                 let pressed = ctx.input(|i| i.pointer.primary_pressed());
@@ -258,7 +292,7 @@ impl TextView {
                 self.follow = 1;
             }
         }
-        if resp.double_clicked() {
+        if resp.double_clicked() && !on_gutter {
             select_word(d);
         }
 
@@ -299,12 +333,14 @@ impl TextView {
         let col_x = |col: usize| text_rect.left() + (col as f32 - self.col_off as f32) * char_w;
         let row_rect = |y: f32| Rect::from_min_size(pos2(text_rect.left(), y), vec2(text_rect.width(), line_h));
 
-        if gutter_w > 0.0 {
-            painter.rect_filled(
-                Rect::from_min_max(rect.left_top(), pos2(rect.left() + gutter_w, rect.bottom())),
-                0.0,
-                visuals.faint_bg_color,
-            );
+        painter.rect_filled(gutter_rect, 0.0, visuals.faint_bg_color);
+        painter.rect_filled(
+            Rect::from_min_max(rect.left_top(), pos2(rect.left() + SEL_STRIP_W, rect.bottom())),
+            0.0,
+            visuals.widgets.inactive.weak_bg_fill,
+        );
+        if resp.hovered() && ctx.pointer_hover_pos().is_some_and(|p| gutter_rect.contains(p)) {
+            ctx.set_cursor_icon(egui::CursorIcon::Default);
         }
         let text_painter = painter.with_clip_rect(text_rect);
         let mut cursor_pos = None;
@@ -349,7 +385,7 @@ impl TextView {
                 }
             }
             // line numbers
-            if let Some(n) = line_no.filter(|_| gutter_w > 0.0) {
+            if let Some(n) = line_no.filter(|_| num_w > 0.0) {
                 painter.text(
                     pos2(rect.left() + gutter_w - PAD_X, y),
                     Align2::RIGHT_TOP,

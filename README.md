@@ -8,7 +8,7 @@ BigEdit 是用 Rust 寫的 Windows 文字編輯器，可以開啟、搜尋、編
 - **兩種介面**：圖形介面（egui）與終端機介面（crossterm）。
 - **比對 / 合併**：雙欄或三欄比對、直接貼上文字比對、三方合併、語法上色，可直接當 SVN 的 diff / merge 工具。
 
-目前版本：2.1（見 [CHANGELOG.md](CHANGELOG.md)）。
+目前版本：2.2（見 [CHANGELOG.md](CHANGELOG.md)）。
 
 ![比對模式](docs/images/compare.png)
 
@@ -20,7 +20,13 @@ BigEdit 是用 Rust 寫的 Windows 文字編輯器，可以開啟、搜尋、編
 - 搜尋全部：以行列出結果，可設定起點、方向、行數；在背景執行，可以取消、分批接續。
 - 跳至行、二進位模式（十六進位檢視與搜尋）。
 - 背景存檔：顯示進度，可以取消。保留原檔屬性（建立時間、壓縮、ACL、替代資料流），存檔前會檢查磁碟空間；可選擇保留 `.bak`。
-- 工具列、Ctrl+滾輪調整字型大小；設定存在 exe 旁的 `bigedit.ini`。
+- 行選取區：點最左側的灰色窄欄或行號選取整行，拖曳選取多行。
+- 工具列、Ctrl+滾輪調整字型大小；設定存在 `%APPDATA%\BigEdit\bigedit.ini`（exe 旁已有 `bigedit.ini` 時用那一份）。
+
+### 檔案總管右鍵選單
+- `BigEdit >` 子選單：`Open with BigEdit`、`Queue for Comparison`、`Compare File(n)`、`Clear Comparison Queue`。
+- 先對 1 或 2 個檔案選 Queue，再對另一個檔案選 Compare File，開啟 2 或 3 欄比對。佇列最多 2 個。
+- 安裝時可勾選加入，或在程式的「設定」中開關；只影響目前使用者，立即生效。
 
 ### 比對模式
 - 可直接貼上兩段文字比對，不必存成檔案。
@@ -41,6 +47,16 @@ cargo build --release
 
 產生的 `target\release\bigedit.exe` 是單一執行檔（約 17 MB），不需要安裝，複製到任何資料夾就能使用。正式版使用 fat LTO，編譯約 10–15 分鐘；開發測試請用下方的 `release-fast`。
 
+### 安裝程式
+
+需要 [Inno Setup 7](https://jrsoftware.org/isdl.php)。先 `cargo build --release`，再執行：
+
+```
+ISCC installer\bigedit.iss
+```
+
+產生 `installer\Output\BigEdit-Setup-<版本>.exe`。安裝到 `C:\Program Files\BigEdit`（需要管理員權限），可選擇加入右鍵選單；從「設定 → 應用程式」解除安裝，會清除右鍵選單、程式檔案與 `%APPDATA%\BigEdit`。
+
 ## 使用方式
 
 ```
@@ -51,6 +67,11 @@ bigedit --diff A B [C]           比對 2 或 3 個檔案（只給 2 或 3 個�
 bigedit --merge THEIRS BASE MINE -o MERGED
                                  三方合併，結果寫到 MERGED
 bigedit --version                顯示版本
+bigedit --queue <檔案>           加入比對佇列（最多 2 個）
+bigedit --compare-queued <檔案>  佇列中的檔案與此檔案比對，並清空佇列
+bigedit --clear-queue            清除比對佇列
+bigedit --shell-register         加入右鍵選單（目前使用者）
+bigedit --shell-unregister       移除右鍵選單
 ```
 
 比對與合併可以用 `--title1` / `--title2` / `--title3` 指定各欄標題。合併模式的結束碼：已存檔為 0，取消或未存檔為 1，參數錯誤為 2。
@@ -107,6 +128,8 @@ cargo run --example gen_syntax     重新產生語法上色主題 assets/themes.
 | `src/compare/` | 比對引擎、三方合併、編碼偵測 |
 | `src/gui/` | 圖形介面 |
 | `src/tui/` | 終端機介面 |
+| `src/shell.rs` | 右鍵選單（登錄機碼）與比對佇列 |
+| `installer/` | Inno Setup 安裝程式腳本 |
 
 使用的主要套件：eframe / egui、memmap2、similar、encoding_rs、chardetng、syntect、crossterm。
 

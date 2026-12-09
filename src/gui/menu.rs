@@ -165,6 +165,9 @@ impl App {
                     }
                 });
             }
+            if ui.button("設定").clicked() {
+                self.settings_dlg = Some(crate::shell::is_registered());
+            }
             if ui.button("關於").clicked() {
                 self.about_open = true;
             }

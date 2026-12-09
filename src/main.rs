@@ -8,6 +8,7 @@ mod compare;
 mod core;
 mod gui;
 mod settings;
+mod shell;
 mod tui;
 
 use std::io;
@@ -64,8 +65,49 @@ fn error_dialog(text: &str) {
     rfd::MessageDialog::new().set_level(rfd::MessageLevel::Error).set_title("BigEdit").set_description(text).show();
 }
 
+/// Explorer context menu and installer commands; None when args are for another mode
+fn shell_cmd(args: &[String]) -> Option<()> {
+    let res = match args {
+        [c, f] if c == "--queue" => shell::enqueue(Path::new(f)),
+        [c] if c == "--clear-queue" => shell::clear_queue(),
+        [c] if c == "--shell-register" => shell::register(),
+        [c] if c == "--shell-unregister" => shell::unregister(),
+        [c, f] if c == "--compare-queued" => {
+            let paths = match shell::take_queue() {
+                Ok(mut q) => {
+                    q.push(PathBuf::from(f));
+                    q
+                }
+                Err(e) => {
+                    error_dialog(&format!("無法讀取比對佇列：{e}"));
+                    std::process::exit(2);
+                }
+            };
+            if paths.len() < 2 {
+                error_dialog("比對佇列是空的，請先對檔案選「Queue for Comparison」");
+                std::process::exit(2);
+            }
+            let titles = vec![None; paths.len()];
+            if let Err(e) = gui::run(gui::Start::Compare { paths, titles }) {
+                error_dialog(&format!("無法啟動：{e}"));
+                std::process::exit(2);
+            }
+            std::process::exit(gui::exit_code());
+        }
+        _ => return None,
+    };
+    if let Err(e) = res {
+        error_dialog(&e.to_string());
+        std::process::exit(1);
+    }
+    Some(())
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    if shell_cmd(&args[1..]).is_some() {
+        return;
+    }
     // Compare / merge: called by SVN without a console, so errors go to a dialog
     if let Some(cmd) = cli::parse(&args[1..]) {
         let start = match cmd {

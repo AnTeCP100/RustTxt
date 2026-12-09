@@ -1,6 +1,6 @@
 [package]
 name = "bigedit"
-version = "2.1.0"
+version = "2.2.0"
 license = "MIT"
 edition = "2021"
 
@@ -35,3 +35,6 @@ inherits = "release"
 lto = false
 codegen-units = 16
 incremental = true
+
+[target."cfg(windows)".dependencies]
+winreg = "0.56.0"

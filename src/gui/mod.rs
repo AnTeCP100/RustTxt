@@ -79,6 +79,8 @@ pub struct App {
     hex_mode: bool,
     hex: HexView,
     about_open: bool,
+    /// Settings dialog: Some(context-menu checkbox state) while open
+    settings_dlg: Option<bool>,
     icon_tex: Option<egui::TextureHandle>,
     /// Find-all panel (including the running background search)
     find_all: FindAll,
@@ -169,6 +171,7 @@ impl App {
             hex_mode: false,
             hex: HexView::default(),
             about_open: false,
+            settings_dlg: None,
             icon_tex: None,
             find_all: FindAll::default(),
             highlight: cfg.highlight,
@@ -925,7 +928,7 @@ impl eframe::App for App {
             }
         }
 
-        if self.pending.is_none() && !self.about_open {
+        if self.pending.is_none() && !self.about_open && self.settings_dlg.is_none() {
             self.shortcuts(&ctx);
             self.wheel_zoom(&ctx);
         }
@@ -1003,6 +1006,7 @@ impl eframe::App for App {
         }
         self.confirm_dialog(&ctx);
         self.about_dialog(&ctx);
+        self.settings_dialog(&ctx);
 
         if self.doc.as_ref().is_some_and(|d| d.buf.index_progress().is_some()) {
             ctx.request_repaint_after(Duration::from_millis(150));

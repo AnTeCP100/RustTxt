@@ -111,6 +111,60 @@ impl App {
         }
     }
 
+    pub(super) fn settings_dialog(&mut self, ctx: &egui::Context) {
+        let Some(mut shell_on) = self.settings_dlg else { return };
+        let (mut save, mut cancel) = (false, false);
+        let resp = egui::Modal::new(egui::Id::unique("settings")).show(ctx, |ui| {
+            ui.set_width(420.0);
+            ui.heading("設定");
+            ui.add_space(8.0);
+            ui.checkbox(&mut shell_on, "加入檔案總管右鍵選單").on_hover_text(
+                "Open with BigEdit / Queue for Comparison / Compare File / Clear Comparison Queue\n只影響目前的使用者，儲存後立即生效",
+            );
+            ui.add_space(8.0);
+            ui.label("比對佇列：");
+            let q = crate::shell::queue();
+            if q.is_empty() {
+                ui.label(egui::RichText::new("（空的）").weak());
+            }
+            for p in &q {
+                ui.label(egui::RichText::new(p.display().to_string()).monospace());
+            }
+            if ui.add_enabled(!q.is_empty(), egui::Button::new("清除佇列")).clicked() {
+                if let Err(e) = crate::shell::clear_queue() {
+                    self.msg = format!("無法清除比對佇列：{e}");
+                }
+            }
+            ui.add_space(8.0);
+            if let Some(p) = crate::settings::path() {
+                ui.label(egui::RichText::new(format!("設定檔：{}", p.display())).weak().small());
+            }
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                save = ui.button("  儲存  ").clicked();
+                cancel = ui.button("  取消  ").clicked();
+            });
+        });
+        self.settings_dlg = Some(shell_on);
+        if save {
+            if shell_on != crate::shell::is_registered() {
+                let (res, done) = if shell_on {
+                    (crate::shell::register(), "已加入右鍵選單")
+                } else {
+                    (crate::shell::unregister(), "已移除右鍵選單")
+                };
+                self.msg = match res {
+                    Ok(()) => format!("{done}，立即生效"),
+                    Err(e) => format!("無法更新右鍵選單：{e}"),
+                };
+            }
+        }
+        if save || cancel || resp.should_close() {
+            self.settings_dlg = None;
+            self.view.focus = true;
+        }
+    }
+
     pub(super) fn about_dialog(&mut self, ctx: &egui::Context) {
         if !self.about_open {
             return;

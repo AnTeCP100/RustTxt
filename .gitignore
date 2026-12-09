@@ -1,5 +1,6 @@
 # 編譯輸出（含 --target-dir 另外指定的 target\bench 等）
 /target/
+/installer/Output/
 
 # BigEdit 執行時產生的檔案（存檔暫存、備份、救援檔、--bench 輸出）
 *.bigedit-tmp

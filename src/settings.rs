@@ -1,4 +1,4 @@
-//! `bigedit.ini` next to the exe: plain `key = value` lines.
+//! `bigedit.ini` (next to the exe if present, else %APPDATA%\BigEdit): plain `key = value` lines.
 //! Missing or invalid values fall back to defaults; unknown keys are kept on save.
 
 use std::io;
@@ -54,8 +54,19 @@ impl Default for Settings {
     }
 }
 
+/// Per-user data folder: %APPDATA%\BigEdit (settings, compare queue)
+pub fn app_dir() -> Option<PathBuf> {
+    let base = std::env::var_os("APPDATA").or_else(|| std::env::var_os("XDG_CONFIG_HOME"))?;
+    Some(PathBuf::from(base).join("BigEdit"))
+}
+
+/// bigedit.ini next to the exe if it exists (portable), otherwise in app_dir
 pub fn path() -> Option<PathBuf> {
-    Some(std::env::current_exe().ok()?.parent()?.join(FILE_NAME))
+    let portable = std::env::current_exe().ok().and_then(|e| Some(e.parent()?.join(FILE_NAME)));
+    match portable {
+        Some(p) if p.exists() => Some(p),
+        _ => app_dir().map(|d| d.join(FILE_NAME)).or(portable),
+    }
 }
 
 impl Settings {
@@ -64,7 +75,10 @@ impl Settings {
     }
 
     pub fn save(&self) -> io::Result<()> {
-        let p = path().ok_or_else(|| io::Error::other("exe path unknown"))?;
+        let p = path().ok_or_else(|| io::Error::other("settings path unknown"))?;
+        if let Some(dir) = p.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
         std::fs::write(p, self.to_ini())
     }
 
