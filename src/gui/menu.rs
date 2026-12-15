@@ -5,7 +5,7 @@ use super::widgets::close_button;
 
 impl App {
     pub(super) fn menu(&mut self, ui: &mut egui::Ui) {
-        let comparing = self.compare.is_some();
+        let comparing = self.compare.is_some() || self.bin.is_some();
         let has_doc = self.doc.is_some() && !comparing;
         // Search and goto also work on the focused compare pane
         let can_find = has_doc || comparing;
@@ -19,7 +19,7 @@ impl App {
                     self.enter_compare();
                 }
                 let n = self.compare.as_ref().map_or(self.cfg.cmp_panes as usize, |c| c.pane_count());
-                let n = if self.merging() { 0 } else { n };
+                let n = if self.merging() { 0 } else if self.bin.is_some() { 2 } else { n };
                 for s in 0..n {
                     if ui.button(format!("開啟{}的檔案…", compare_view::side_name(s, n))).clicked() {
                         self.cmp_open_side(s);
@@ -101,6 +101,27 @@ impl App {
             if comparing {
                 use super::compare_view::Nav;
                 ui.menu_button("比對", |ui| {
+                    if self.bin.is_some() {
+                        for (label, n) in [
+                            ("第一個差異      Alt+Home", Nav::First),
+                            ("上一個差異      Alt+↑ / Shift+F7", Nav::Prev),
+                            ("下一個差異      Alt+↓ / F7", Nav::Next),
+                            ("最後一個差異    Alt+End", Nav::Last),
+                        ] {
+                            if ui.button(label).clicked() {
+                                self.cmp_nav(n);
+                            }
+                        }
+                        ui.separator();
+                        let mut on = true;
+                        if ui.checkbox(&mut on, "二進位比對  Ctrl+B").clicked() {
+                            self.toggle_bin_compare();
+                        }
+                        if ui.button("重新載入").clicked() {
+                            self.bin_reload();
+                        }
+                        return;
+                    }
                     if self.merging() {
                         use super::compare_view::Pick;
                         if ui.button("上一個衝突      Shift+F8").clicked() {
@@ -150,6 +171,16 @@ impl App {
                     if ui.checkbox(&mut three, "三欄").clicked() {
                         self.cmp_set_three(three);
                     }
+                    let can_bin = self.compare.as_ref().is_some_and(|c| c.file_pair().is_some());
+                    let mut bin = false;
+                    if ui
+                        .add_enabled(can_bin, egui::Checkbox::new(&mut bin, "二進位比對  Ctrl+B"))
+                        .on_hover_text("以十六進位逐 byte 比對左右兩個檔案")
+                        .on_disabled_hover_text("左右兩欄都開啟檔案（非三欄、非合併）才能使用")
+                        .clicked()
+                    {
+                        self.toggle_bin_compare();
+                    }
                     if ui.button("欄寬平均分配").on_hover_text("也可拖曳欄標題之間的把手調整，按兩下恢復平均").clicked() {
                         if let Some(c) = self.compare.as_mut() {
                             c.set_widths(&[]);
@@ -178,7 +209,7 @@ impl App {
         let Some(kind) = self.prompt else { return };
         let comparing_bar = self.compare.is_some();
         ui.horizontal(|ui| {
-            ui.label(match (kind, self.hex_mode && !comparing_bar) {
+            ui.label(match (kind, (self.hex_mode && !comparing_bar) || self.bin.is_some()) {
                 (PromptKind::Find, _) => "搜尋:",
                 (PromptKind::Goto, false) => "跳至行號 (或 50%):",
                 (PromptKind::Goto, true) => "跳至位移 (十進位、0x1A2B 或 50%):",
@@ -237,6 +268,14 @@ impl App {
 
     pub(super) fn status_bar(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
+            if let Some(b) = &self.bin {
+                ui.label(b.status());
+                if !self.msg.is_empty() {
+                    ui.separator();
+                    ui.label(&self.msg);
+                }
+                return;
+            }
             if let Some(c) = &self.compare {
                 ui.label(c.status());
                 if let Some(name) = c.syntax_name().filter(|_| self.cmp_syntax) {

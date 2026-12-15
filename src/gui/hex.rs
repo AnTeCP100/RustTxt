@@ -15,7 +15,7 @@ const PAD_X: f32 = 6.0;
 #[derive(Default)]
 pub struct HexView {
     /// Row number of the first visible row
-    top_row: u64,
+    pub top_row: u64,
     /// 0 = next input is the high nibble, 1 = low nibble
     nibble: u8,
     /// Focus is in the ASCII column
@@ -23,6 +23,19 @@ pub struct HexView {
     /// Insert mode (default is overwrite)
     pub insert: bool,
     wheel_acc: f32,
+}
+
+/// Binary compare: the other file and difference colors
+pub struct HexCmp<'a> {
+    pub other: &'a Doc,
+    /// Scroll range and offset width follow the longer file
+    pub scroll_len: u64,
+    /// Byte differs from the other file
+    pub changed: egui::Color32,
+    /// Byte exists in this file only
+    pub only: egui::Color32,
+    /// Row containing a difference
+    pub row: egui::Color32,
 }
 
 /// Column positions of each field (in monospace cells)
@@ -41,6 +54,11 @@ impl Layout {
     fn ascii_col(&self, i: usize) -> usize {
         self.hex_col(16) + 1 + i
     }
+}
+
+/// Width needed to show a full row (offset, hex, ASCII, scrollbar) for a file of len bytes
+pub fn row_width(len: u64, char_w: f32) -> f32 {
+    (Layout::new(len).ascii_col(16) + 1) as f32 * char_w + 2.0 * PAD_X + SCROLLBAR_W
 }
 
 /// Copy selection: hex column copies "4A 6F 68", ASCII column copies text
@@ -157,7 +175,7 @@ impl HexView {
         true
     }
 
-    #[allow(clippy::too_many_arguments)]
+    /// Draw and handle input; returns true if focused or pressed this frame
     #[allow(clippy::too_many_arguments)]
     pub fn show(
         &mut self,
@@ -168,7 +186,8 @@ impl HexView {
         focus_editor: &mut bool,
         msg: &mut String,
         highlight: Option<&Pattern>,
-    ) {
+        cmp: Option<&HexCmp>,
+    ) -> bool {
         let rect = ui.available_rect_before_wrap();
         let resp = ui.allocate_rect(rect, Sense::click_and_drag());
         let id = resp.id;
@@ -241,9 +260,10 @@ impl HexView {
         }
 
         let len = d.buf.len();
-        let total_rows = len / BPR + 1;
+        let vlen = cmp.map_or(len, |c| c.scroll_len.max(len));
+        let total_rows = vlen / BPR + 1;
         let max_top = total_rows.saturating_sub(rows as u64);
-        let lay = Layout::new(len);
+        let lay = Layout::new(vlen);
 
         // ---- mouse wheel ----
         if resp.hovered() {
@@ -272,6 +292,7 @@ impl HexView {
         // ---- mouse click / drag selection ----
         let x0 = rect.left() + PAD_X;
         let on_sb = ctx.input(|i| i.pointer.press_origin()).is_some_and(|p| sb_rect.contains(p));
+        let pressed_here = resp.is_pointer_button_down_on() || sb_resp.is_pointer_button_down_on();
         if !on_sb && (resp.is_pointer_button_down_on() || resp.drag_started()) {
             if let Some(p) = resp.interact_pointer_pos() {
                 let pressed = ctx.input(|i| i.pointer.primary_pressed());
@@ -345,6 +366,9 @@ impl HexView {
 
         let first = self.top_row * BPR;
         let block = d.buf.read(first, first + rows as u64 * BPR);
+        // Binary compare: the other file's bytes at the same offsets
+        let other = cmp.map(|c| c.other.buf.read(first, first + rows as u64 * BPR));
+        let differs = |k: usize| other.as_ref().is_some_and(|o| o.get(k).is_none_or(|&x| x != block[k]));
         // Search highlight: mark every byte of matches within the visible range
         let mut marks = vec![false; block.len()];
         if let Some(nd) = highlight.filter(|n| !n.is_empty()) {
@@ -359,12 +383,13 @@ impl HexView {
             }
             let y = rect.top() + r as f32 * line_h;
             let is_crow = base / BPR == crow;
-            if is_crow {
-                painter.rect_filled(
-                    Rect::from_min_max(pos2(col_x(lay.off_digits) + char_w, y), pos2(sb_rect.left(), y + line_h)),
-                    0.0,
-                    visuals.faint_bg_color,
-                );
+            let lo = r * BPR as usize;
+            let bytes = &block[lo.min(block.len())..(lo + BPR as usize).min(block.len())];
+            let row_rect = Rect::from_min_max(pos2(col_x(lay.off_digits) + char_w, y), pos2(sb_rect.left(), y + line_h));
+            if let Some(c) = cmp.filter(|_| (0..bytes.len()).any(|i| differs(lo + i))) {
+                painter.rect_filled(row_rect, 0.0, c.row);
+            } else if is_crow {
+                painter.rect_filled(row_rect, 0.0, visuals.faint_bg_color);
             }
             painter.text(
                 pos2(x0, y),
@@ -373,12 +398,17 @@ impl HexView {
                 font.clone(),
                 if is_crow { text_color } else { weak },
             );
-            let lo = r * BPR as usize;
-            let bytes = &block[lo.min(block.len())..(lo + BPR as usize).min(block.len())];
             for (i, &b) in bytes.iter().enumerate() {
                 let o = base + i as u64;
                 let hx = col_x(lay.hex_col(i));
                 let ax = col_x(lay.ascii_col(i));
+                if let Some(c) = cmp.filter(|_| differs(lo + i)) {
+                    let only = other.as_ref().is_some_and(|o| lo + i >= o.len());
+                    let bg = if only { c.only } else { c.changed };
+                    let w = if i < 15 && i + 1 < bytes.len() && differs(lo + i + 1) { (lay.hex_col(i + 1) - lay.hex_col(i)) as f32 } else { 2.0 };
+                    painter.rect_filled(Rect::from_min_size(pos2(hx, y), vec2(w * char_w, line_h)), 0.0, bg);
+                    painter.rect_filled(Rect::from_min_size(pos2(ax, y), vec2(char_w, line_h)), 0.0, bg);
+                }
                 if marks[lo + i] {
                     let w = if i < 15 && marks.get(lo + i + 1) == Some(&true) {
                         (lay.hex_col(i + 1) - lay.hex_col(i)) as f32
@@ -431,6 +461,7 @@ impl HexView {
             let c = if sb_resp.hovered() || sb_resp.dragged() { visuals.widgets.hovered.bg_fill } else { visuals.widgets.inactive.bg_fill };
             painter.rect_filled(thumb, 4.0, c);
         }
+        focused || pressed_here
     }
 }
 

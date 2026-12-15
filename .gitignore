@@ -21,3 +21,5 @@ Desktop.ini
 
 # 測試用大檔
 *.bigfile
+
+/Temp/

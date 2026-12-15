@@ -5,7 +5,8 @@
 //! - The result is a sequence of hunks (`Hunk`) covering all lines of both texts without gaps, including equal hunks,
 //!   used directly by the connecting bands, synchronized scrolling and diff navigation.
 //! - Within a changed hunk, line similarity is computed per word / single symbol, and dynamic programming picks
-//!   the in-order pairing with the highest total similarity; paired lines then get intra-line diffs.
+//!   the in-order pairing with the highest total similarity (whitespace not counted); the hunk is then split so
+//!   paired lines face each other 1:1 and unpaired lines become insert / delete hunks; paired lines get intra-line diffs.
 //! - Time-limited (`DEADLINE`): extreme inputs return a coarser but correct result instead of freezing the UI.
 
 use similar::{capture_diff_slices, capture_diff_slices_deadline, Algorithm, DiffOp};
@@ -182,18 +183,54 @@ pub fn diff_lines(la: &[&str], lb: &[&str], o: &Options) -> Diff {
     }
     b.equal_until(la.len(), lb.len());
 
-    for h in &mut b.hunks {
-        h.kind = match (h.kind, h.left.is_empty(), h.right.is_empty()) {
-            (Kind::Equal, _, _) => Kind::Equal,
-            (_, true, _) => Kind::Insert,
-            (_, _, true) => Kind::Delete,
-            _ => Kind::Change,
-        };
+    let mut hunks = Vec::with_capacity(b.hunks.len());
+    for mut h in b.hunks {
+        h.kind = changed_kind(h.kind, &h.left, &h.right);
         if h.kind == Kind::Change {
-            h.pairs = pair_lines(la, h.left.clone(), lb, h.right.clone(), o);
+            let pairs = pair_lines(la, h.left.clone(), lb, h.right.clone(), o);
+            split_change(&h.left, &h.right, pairs, &mut hunks);
+        } else {
+            hunks.push(h);
         }
     }
-    Diff { hunks: b.hunks, timed_out }
+    Diff { hunks, timed_out }
+}
+
+fn changed_kind(kind: Kind, a: &Range<usize>, b: &Range<usize>) -> Kind {
+    match (kind, a.is_empty(), b.is_empty()) {
+        (Kind::Equal, _, _) => Kind::Equal,
+        (_, true, _) => Kind::Insert,
+        (_, _, true) => Kind::Delete,
+        _ => Kind::Change,
+    }
+}
+
+/// Split a changed hunk at its paired lines: runs of consecutive pairs become 1:1 change hunks,
+/// unpaired lines between them become insert / delete / unpaired change hunks
+fn split_change(ra: &Range<usize>, rb: &Range<usize>, pairs: Vec<LinePair>, out: &mut Vec<Hunk>) {
+    let (mut ca, mut cb) = (ra.start, rb.start);
+    let mut run: Option<Hunk> = None;
+    for p in pairs {
+        if let Some(h) = run.as_mut().filter(|h| h.left.end == p.left && h.right.end == p.right) {
+            h.left.end += 1;
+            h.right.end += 1;
+            h.pairs.push(p);
+            continue;
+        }
+        out.extend(run.take());
+        if ca < p.left || cb < p.right {
+            out.push(Hunk { kind: changed_kind(Kind::Change, &(ca..p.left), &(cb..p.right)), left: ca..p.left, right: cb..p.right, pairs: Vec::new() });
+        }
+        (ca, cb) = (p.left + 1, p.right + 1);
+        run = Some(Hunk { kind: Kind::Change, left: p.left..ca, right: p.right..cb, pairs: vec![p] });
+    }
+    if let Some(h) = run {
+        (ca, cb) = (h.left.end, h.right.end);
+        out.push(h);
+    }
+    if ca < ra.end || cb < rb.end {
+        out.push(Hunk { kind: changed_kind(Kind::Change, &(ca..ra.end), &(cb..rb.end)), left: ca..ra.end, right: cb..rb.end, pairs: Vec::new() });
+    }
 }
 
 /// A run of equal or differing lines (indices into the participating-line keys)
@@ -327,9 +364,10 @@ fn tok_ops(a: &[Tok], b: &[Tok]) -> Vec<DiffOp> {
     capture_diff_slices(Algorithm::Myers, &ka, &kb)
 }
 
-/// Similarity 0–1: equal bytes × 2 / total bytes of both sides
+/// Similarity 0–1: equal non-whitespace bytes × 2 / non-whitespace bytes of both sides
 fn similarity(a: &[Tok], b: &[Tok]) -> f32 {
-    let len = |t: &[Tok]| t.iter().map(|x| x.range.len()).sum::<usize>();
+    let size = |t: &Tok| if t.key.trim().is_empty() { 0 } else { t.range.len() };
+    let len = |t: &[Tok]| t.iter().map(size).sum::<usize>();
     let total = len(a) + len(b);
     if total == 0 {
         return 1.0;
@@ -337,7 +375,7 @@ fn similarity(a: &[Tok], b: &[Tok]) -> f32 {
     let same: usize = tok_ops(a, b)
         .iter()
         .filter_map(|op| match *op {
-            DiffOp::Equal { old_index, len, .. } => Some(a[old_index..old_index + len].iter().map(|t| t.range.len()).sum::<usize>()),
+            DiffOp::Equal { old_index, len, .. } => Some(a[old_index..old_index + len].iter().map(size).sum::<usize>()),
             _ => None,
         })
         .sum();
@@ -593,13 +631,25 @@ mod tests {
         let a = "start\nint total = count + 1;\nreturn total * price;\nend\n";
         let b = "start\nint total = count + 2;\nlog(\"debug\");\nreturn total * cost;\nend\n";
         let d = run(a, b, &Options::default());
-        let h = d.changes().next().unwrap();
-        assert_eq!((h.kind, h.left.clone(), h.right.clone()), (Kind::Change, 1..3, 1..4));
-        let pairs: Vec<(usize, usize)> = h.pairs.iter().map(|p| (p.left, p.right)).collect();
-        assert_eq!(pairs, vec![(1, 1), (2, 3)], "the log line has no counterpart");
+        // Split at the pairs: the log line has no counterpart and becomes an insert
+        assert_eq!(
+            shape(&d),
+            vec![(Kind::Equal, 0..1, 0..1), (Kind::Change, 1..2, 1..2), (Kind::Insert, 2..2, 2..3), (Kind::Change, 2..3, 3..4), (Kind::Equal, 3..4, 4..5)]
+        );
+        let pairs: Vec<(usize, usize)> = d.changes().flat_map(|h| h.pairs.iter().map(|p| (p.left, p.right))).collect();
+        assert_eq!(pairs, vec![(1, 1), (2, 3)]);
         // Completely different lines are not paired
         let d = run("aaaa bbbb\n", "1234 5678\n", &Options::default());
         assert!(d.hunks[0].pairs.is_empty());
+    }
+
+    #[test]
+    fn reindented_text_with_extra_first_line_aligns() {
+        let a = "root\n  Item 0\n    x: 1\n  Item 1\n";
+        let b = "header\n  root\n    Item 0\n      x: 1\n    Item 1\n";
+        let d = run(a, b, &Options::default());
+        assert_eq!(shape(&d), vec![(Kind::Insert, 0..0, 0..1), (Kind::Change, 0..4, 1..5)]);
+        assert_eq!(d.hunks[1].pairs.len(), 4);
     }
 
     #[test]

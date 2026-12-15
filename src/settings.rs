@@ -40,7 +40,7 @@ impl Default for Settings {
             toolbar: true,
             window: None,
             maximized: false,
-            cmp_whitespace: 0,
+            cmp_whitespace: 1,
             cmp_ignore_case: false,
             cmp_ignore_eol: true,
             cmp_ignore_blank: false,

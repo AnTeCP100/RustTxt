@@ -113,6 +113,12 @@ fn colors(dark: bool) -> Colors {
     }
 }
 
+/// Binary compare colors: [changed byte, byte in one file only, row with a difference, overview mark]
+pub(super) fn bin_colors(dark: bool) -> [Color32; 4] {
+    let c = colors(dark);
+    [c.changed_span, c.added, c.changed, c.changed_mark]
+}
+
 impl Colors {
     fn mark(&self, k: Kind) -> Color32 {
         match k {
@@ -147,6 +153,8 @@ pub(crate) struct Pane {
     syn: Option<Syntax>,
     last_top: u64,
     last_col: usize,
+    /// May scroll past the end (last line up to the middle)
+    overscroll: bool,
 }
 
 /// Decoration adapter for one pane
@@ -222,6 +230,7 @@ impl Pane {
             syn: None,
             last_top: 0,
             last_col: 0,
+            overscroll: false,
         })
     }
 
@@ -245,6 +254,7 @@ impl Pane {
             syn: None,
             last_top: 0,
             last_col: 0,
+            overscroll: false,
         }
     }
 
@@ -271,10 +281,11 @@ impl Pane {
         self.last_top = self.view.top;
     }
 
-    /// Lowest top line: the last line stays at the middle of the pane, never higher
+    /// Lowest top line: the last line at the bottom edge, or at the middle with overscroll
     fn max_top(&self) -> u64 {
         let n = self.doc.buf.line_count().unwrap_or(0);
-        n.saturating_sub((self.view.rows as u64 / 2).max(1))
+        let rows = (self.view.rows as u64).max(1);
+        n.saturating_sub(if self.overscroll { (rows / 2).max(1) } else { rows })
     }
 
     /// Start offset of a line; past the last line = end of file
@@ -429,6 +440,8 @@ pub(crate) struct Compare {
     versions: Vec<u64>,
     /// Pane with keyboard focus
     focus: usize,
+    /// A binary file was opened in this pane: the app switches to binary compare
+    pub bin_request: Option<(usize, PathBuf)>,
     /// Current difference and the pane cursors when it was selected; it stays current until a cursor moves
     cur: Option<DiffRef>,
     cur_cursors: Vec<u64>,
@@ -716,6 +729,7 @@ impl Compare {
             opts,
             versions: Vec::new(),
             focus: 0,
+            bin_request: None,
             cur: None,
             cur_cursors: Vec::new(),
             widths: norm_widths(&[], n),
@@ -754,6 +768,10 @@ impl Compare {
     pub fn set_file(&mut self, s: usize, path: &Path) -> Result<(), String> {
         if self.is_merge() {
             return Err("合併模式不能更換檔案".into());
+        }
+        if file::is_binary(path) {
+            self.bin_request = Some((s, path.to_path_buf()));
+            return Ok(());
         }
         let mut p = Pane::load(path, None)?;
         p.doc.match_case = self.panes[s].doc.match_case;
@@ -890,6 +908,15 @@ impl Compare {
             }
             pair.merged_total = row;
             self.pairs.push(pair);
+        }
+        // Overscroll only when the line counts differ and the last lines differ (surrounding whitespace ignored)
+        let lines: Vec<Vec<&str>> = texts.iter().map(|t| diff::lines(t)).collect();
+        let overscroll = self.pairs.iter().enumerate().any(|(k, pair)| {
+            let (l, r) = (&lines[k], &lines[k + 1]);
+            pair.open && l.len() != r.len() && l.last().map(|s| s.trim()) != r.last().map(|s| s.trim())
+        });
+        for p in &mut self.panes {
+            p.overscroll = overscroll;
         }
     }
 
@@ -1228,6 +1255,19 @@ impl Compare {
             }
         }
         self.panes[src].last_top = self.panes[src].view.top;
+    }
+
+    /// File on disk shown in pane s
+    pub fn pane_file(&self, s: usize) -> Option<PathBuf> {
+        self.panes.get(s).filter(|p| p.opened && !p.missing).map(|p| p.doc.path.clone())
+    }
+
+    /// Paths and titles when exactly two files on disk are compared (switch to binary compare)
+    pub fn file_pair(&self) -> Option<(Vec<PathBuf>, Vec<Option<String>>)> {
+        if self.panes.len() != 2 || self.is_merge() || self.panes.iter().any(|p| !p.opened || p.missing) {
+            return None;
+        }
+        Some((self.panes.iter().map(|p| p.doc.path.clone()).collect(), self.panes.iter().map(|p| p.title.clone()).collect()))
     }
 
     pub fn title(&self) -> String {
@@ -1890,6 +1930,27 @@ mod tests {
         assert!(!c.is_open(0) && c.is_open(1));
         assert!(!c.pairs[0].open && c.pairs[0].diff.hunks.is_empty());
         assert_eq!(c.position_text(), "請貼上文字或開啟檔案");
+    }
+
+    #[test]
+    fn overscroll_only_with_different_tail() {
+        let over = |a: &str, b: &str| {
+            let mut c = Compare::empty(2, Options::default(), false);
+            c.panes[0].doc.insert(a.as_bytes());
+            c.panes[1].doc.insert(b.as_bytes());
+            c.rediff();
+            c.panes[0].overscroll
+        };
+        // Same end, extra line at the top
+        assert!(!over("a\nb\nc\n", "x\na\nb\nc\n"));
+        // Re-indented lines with an extra line at the top: the last lines are paired
+        assert!(!over("  a\n  b\n  end\n", "top\n    a\n    b\n    end\n"));
+        // Extra lines at the end
+        assert!(over("a\nb\n", "a\nb\nc\nd\n"));
+        // Same line counts
+        assert!(!over("a\nb\n", "a\nc\n"));
+        // Different last line
+        assert!(over("a\nb\n", "a\nb\nx\n"));
     }
 
     #[test]

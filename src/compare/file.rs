@@ -66,6 +66,18 @@ pub fn load_with(path: &Path, enc: Option<Enc>) -> Result<Loaded, LoadError> {
     })
 }
 
+/// Binary check on the first BINARY_PROBE bytes only (same rule as loading); missing / unreadable = false
+pub fn is_binary(path: &Path) -> bool {
+    use std::io::Read;
+    let Ok(f) = std::fs::File::open(path) else { return false };
+    let mut head = Vec::with_capacity(BINARY_PROBE);
+    if f.take(BINARY_PROBE as u64).read_to_end(&mut head).is_err() {
+        return false;
+    }
+    let enc = encoding::detect(&head);
+    !matches!(enc.encoding.name(), "UTF-16LE" | "UTF-16BE") && memchr::memchr(0, &head).is_some()
+}
+
 /// Build from file content (tests and re-decoding)
 pub fn from_bytes(path: &Path, bytes: &[u8], enc: Option<Enc>) -> Result<Loaded, LoadError> {
     if bytes.len() as u64 > MAX_BYTES {

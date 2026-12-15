@@ -95,6 +95,10 @@ impl App {
         if !merging && tool_button(ui, icons::COLUMNS, "三欄比對（左｜中｜右，以中間為基準）", true, three).clicked() {
             self.cmp_set_three(!three);
         }
+        let can_bin = self.compare.as_ref().is_some_and(|c| c.file_pair().is_some());
+        if !merging && tool_button(ui, icons::BINARY, "二進位比對 (Ctrl+B)：左右兩欄都開啟檔案時可用", can_bin, false).clicked() {
+            self.toggle_bin_compare();
+        }
         if tool_button(ui, icons::LIST_NUMBERS, "行號", true, self.cmp_line_numbers).clicked() {
             self.cmp_line_numbers = !self.cmp_line_numbers;
         }
@@ -206,8 +210,64 @@ impl App {
         }
     }
 
+    /// Binary compare toolbar: files, mode, search, navigation, zoom, close
+    fn bin_toolbar(&mut self, ui: &mut egui::Ui) {
+        use super::compare_view::Nav;
+        if tool_button(ui, icons::GIT_DIFF, "比對多個檔案…（2 或 3 個）", true, false).clicked() {
+            self.compare_dialog();
+        }
+        if tool_button(ui, icons::ARROWS_CLOCKWISE, "重新載入兩個檔案", true, false).clicked() {
+            self.bin_reload();
+        }
+        if tool_button(ui, icons::BINARY, "二進位比對 (Ctrl+B)：再按一下改回文字比對", true, true).clicked() {
+            self.toggle_bin_compare();
+        }
+        ui.separator();
+        if tool_button(ui, icons::MAGNIFYING_GLASS, "在目前的欄搜尋 (Ctrl+F)", true, false).clicked() {
+            self.open_prompt(PromptKind::Find);
+        }
+        if tool_button(ui, icons::LIST_NUMBERS, "跳至位移 (Ctrl+G)", true, false).clicked() {
+            self.open_prompt(PromptKind::Goto);
+        }
+        ui.separator();
+        let nav = [
+            (icons::CARET_DOUBLE_UP, "第一個差異 (Alt+Home)", Nav::First),
+            (icons::ARROW_UP, "上一個差異 (Alt+↑ / Shift+F7)", Nav::Prev),
+            (icons::ARROW_DOWN, "下一個差異 (Alt+↓ / F7)", Nav::Next),
+            (icons::CARET_DOUBLE_DOWN, "最後一個差異 (Alt+End)", Nav::Last),
+        ];
+        for (icon, tip, n) in nav {
+            if tool_button(ui, icon, tip, true, false).clicked() {
+                self.cmp_nav(n);
+            }
+        }
+        ui.separator();
+        self.zoom_controls(ui);
+        ui.separator();
+        if tool_button(ui, icons::X, "關閉比對 (Esc)", true, false).clicked() {
+            self.close_compare();
+        }
+    }
+
+    pub(super) fn bin_reload(&mut self) {
+        if let Some(b) = &self.bin {
+            let (paths, titles) = (b.paths(), b.titles());
+            self.open_bin(&paths, &titles);
+            if self.bin.is_some() {
+                self.msg = "已重新載入".into();
+            }
+        }
+    }
+
     pub(super) fn toolbar(&mut self, ui: &mut egui::Ui) {
         let has_doc = self.doc.is_some();
+        if self.bin.is_some() {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 2.0;
+                self.bin_toolbar(ui);
+            });
+            return;
+        }
         if self.compare.is_some() {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 2.0;
