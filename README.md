@@ -145,6 +145,6 @@ cargo run --example gen_syntax     重新產生語法上色主題 assets/themes.
 
 ## 授權
 
-[MIT](LICENSE)。
+[MITNC-1.0](LICENSE)。
 
 工具列圖示來自 [Phosphor Icons](https://phosphoricons.com/)（MIT，見 `assets/icons-LICENSE.txt`）。
