@@ -1,6 +1,8 @@
 //! UI-independent editing logic: cursor, selection, line/column geometry, editing, search, goto.
 //! Shared by the terminal UI (tui) and the GUI (gui).
 
+use crate::i18n::tr;
+use crate::trf;
 use crate::core::buffer::{Buffer, CommitError, Written};
 use crate::core::fsutil::Backup;
 use crate::core::pattern::Pattern;
@@ -29,10 +31,10 @@ pub fn parse_hex(s: &str) -> Result<Vec<u8>, String> {
     let digits: Vec<u8> = s
         .chars()
         .filter(|c| !c.is_whitespace())
-        .map(|c| c.to_digit(16).map(|v| v as u8).ok_or_else(|| format!("「{c}」不是十六進位數字")))
+        .map(|c| c.to_digit(16).map(|v| v as u8).ok_or_else(|| trf!("「{c}」不是十六進位數字", c = c)))
         .collect::<Result<_, _>>()?;
     if digits.len() % 2 != 0 {
-        return Err("十六進位位數必須是偶數".into());
+        return Err(tr("十六進位位數必須是偶數").into());
     }
     Ok(digits.chunks(2).map(|p| p[0] << 4 | p[1]).collect())
 }
@@ -282,7 +284,7 @@ impl Doc {
     pub fn selected_text(&self) -> Option<Result<String, String>> {
         let (s, e) = self.selection()?;
         if e - s > MAX_CLIPBOARD {
-            return Some(Err(format!("選取範圍 {} 太大，上限 {}", human(e - s), human(MAX_CLIPBOARD))));
+            return Some(Err(trf!("選取範圍 {v1} 太大，上限 {v2}", v1 = human(e - s), v2 = human(MAX_CLIPBOARD))));
         }
         Some(Ok(String::from_utf8_lossy(&self.buf.read(s, e)).into_owned()))
     }
@@ -367,7 +369,7 @@ impl Doc {
     pub fn selected_bytes(&self, limit: u64) -> Option<Result<Vec<u8>, String>> {
         let (s, e) = self.selection()?;
         if e - s > limit {
-            return Some(Err(format!("選取範圍 {} 太大，上限 {}", human(e - s), human(limit))));
+            return Some(Err(trf!("選取範圍 {v1} 太大，上限 {v2}", v1 = human(e - s), v2 = human(limit))));
         }
         Some(Ok(self.buf.read(s, e)))
     }
@@ -450,7 +452,7 @@ impl Doc {
 
     fn find_dir(&mut self, forward: bool, include_cursor: bool) -> Result<String, String> {
         if self.last_search.trim().is_empty() {
-            return Err("請先輸入搜尋字串".into());
+            return Err(tr("請先輸入搜尋字串").into());
         }
         let needle = self.search_pattern()?;
         let t = Instant::now();
@@ -476,18 +478,18 @@ impl Doc {
                 self.anchor = Some(p);
                 self.cursor = p + needle.len() as u64;
                 self.want_col = None;
-                Ok(format!(
-                    "找到 \"{}\"{} ({:.1} ms)",
-                    self.last_search,
-                    match (wrapped, forward) {
+                Ok(trf!(
+                    "找到 \"{text}\"{wrap} ({ms} ms)",
+                    text = self.last_search,
+                    wrap = match (wrapped, forward) {
                         (false, _) => "",
-                        (true, true) => " (已從檔頭繼續)",
-                        (true, false) => " (已從檔尾繼續)",
+                        (true, true) => tr(" (已從檔頭繼續)"),
+                        (true, false) => tr(" (已從檔尾繼續)"),
                     },
-                    t.elapsed().as_secs_f64() * 1000.0
+                    ms = format!("{:.1}", t.elapsed().as_secs_f64() * 1000.0)
                 ))
             }
-            None => Err(format!("找不到 \"{}\"", self.last_search)),
+            None => Err(trf!("找不到 \"{last_search}\"", last_search = self.last_search)),
         }
     }
 
@@ -495,14 +497,14 @@ impl Doc {
     pub fn goto(&mut self, input: &str) -> Result<(), String> {
         let s = input.trim();
         let target = if let Some(p) = s.strip_suffix('%') {
-            let v: f64 = p.trim().parse().map_err(|_| "格式錯誤".to_string())?;
+            let v: f64 = p.trim().parse().map_err(|_| tr("格式錯誤").to_string())?;
             let off = (self.buf.len() as f64 * v.clamp(0.0, 100.0) / 100.0) as u64;
             self.line_start(off.min(self.buf.len()))
         } else {
-            let n: u64 = s.parse().map_err(|_| "格式錯誤".to_string())?;
+            let n: u64 = s.parse().map_err(|_| tr("格式錯誤").to_string())?;
             self.buf
                 .offset_of_line(n.saturating_sub(1))
-                .ok_or_else(|| "行索引尚在建立中，可先用百分比跳轉，例如 50%".to_string())?
+                .ok_or_else(|| tr("行索引尚在建立中，可先用百分比跳轉，例如 50%").to_string())?
         };
         self.set_cursor(target, false);
         self.want_col = None;
@@ -514,12 +516,12 @@ impl Doc {
         let s = input.trim();
         let len = self.buf.len();
         let target = if let Some(p) = s.strip_suffix('%') {
-            let v: f64 = p.trim().parse().map_err(|_| "格式錯誤".to_string())?;
+            let v: f64 = p.trim().parse().map_err(|_| tr("格式錯誤").to_string())?;
             (len as f64 * v.clamp(0.0, 100.0) / 100.0) as u64
         } else if let Some(h) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
-            u64::from_str_radix(h.trim(), 16).map_err(|_| "格式錯誤".to_string())?
+            u64::from_str_radix(h.trim(), 16).map_err(|_| tr("格式錯誤").to_string())?
         } else {
-            s.parse().map_err(|_| "格式錯誤".to_string())?
+            s.parse().map_err(|_| tr("格式錯誤").to_string())?
         };
         self.set_cursor(target.min(len), false);
         self.want_col = None;
@@ -541,28 +543,28 @@ impl Doc {
         let fail = |msg: String| SaveFail { msg, retry: None };
         let w = match r {
             Ok(w) => w,
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => return Err(fail("已取消儲存，檔案未變更".into())),
-            Err(e) => return Err(fail(format!("儲存失敗: {e}"))),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => return Err(fail(tr("已取消儲存，檔案未變更").into())),
+            Err(e) => return Err(fail(trf!("儲存失敗: {e}", e = e))),
         };
         let path = w.path().to_path_buf();
         match self.buf.commit_save(w, ignore_merge) {
             Ok(backup) => {
                 self.name = file_name(&path);
                 self.path = path;
-                let mut m = format!("已儲存 ({:.0} ms)", started.elapsed().as_secs_f64() * 1000.0);
+                let mut m = trf!("已儲存 ({v1} ms)", v1 = format!("{:.0}", started.elapsed().as_secs_f64() * 1000.0));
                 if ignore_merge {
-                    m.push_str("（未保留原檔的部分屬性）");
+                    m.push_str(tr("（未保留原檔的部分屬性）"));
                 }
                 match backup {
                     Backup::None => {}
-                    Backup::Kept(p) => m.push_str(&format!("，原檔已備份為 {}", file_name(&p))),
-                    Backup::Failed(e) => m.push_str(&format!("。注意：{e}")),
+                    Backup::Kept(p) => m.push_str(&trf!("，原檔已備份為 {v1}", v1 = file_name(&p))),
+                    Backup::Failed(e) => m.push_str(&trf!("。注意：{e}", e = e)),
                 }
                 Ok(m)
             }
-            Err(CommitError::MergeFailed(e, w)) => Err(SaveFail { msg: format!("儲存失敗: {e}"), retry: Some(w) }),
-            Err(CommitError::Other(e)) if ignore_merge => Err(fail(format!("儲存失敗: {e}（不保留屬性也無法取代原檔，檔案未變更）"))),
-            Err(CommitError::Other(e)) => Err(fail(format!("儲存失敗: {e}"))),
+            Err(CommitError::MergeFailed(e, w)) => Err(SaveFail { msg: trf!("儲存失敗: {e}", e = e), retry: Some(w) }),
+            Err(CommitError::Other(e)) if ignore_merge => Err(fail(trf!("儲存失敗: {e}（不保留屬性也無法取代原檔，檔案未變更）", e = e))),
+            Err(CommitError::Other(e)) => Err(fail(trf!("儲存失敗: {e}", e = e))),
         }
     }
 
@@ -575,9 +577,9 @@ impl Doc {
             Ok(()) => {
                 self.name = file_name(&path);
                 self.path = path;
-                Ok(format!("已儲存 ({:.0} ms)", t.elapsed().as_secs_f64() * 1000.0))
+                Ok(trf!("已儲存 ({v1} ms)", v1 = format!("{:.0}", t.elapsed().as_secs_f64() * 1000.0)))
             }
-            Err(e) => Err(format!("儲存失敗: {e}")),
+            Err(e) => Err(trf!("儲存失敗: {e}", e = e)),
         }
     }
 }

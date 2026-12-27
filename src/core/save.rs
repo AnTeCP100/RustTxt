@@ -1,5 +1,6 @@
 //! Background save: a worker thread writes a document snapshot to a tmp file; the main thread then replaces the original.
 
+use crate::i18n::tr;
 use crate::core::buffer::{SaveCtl, Text, Written};
 use std::io;
 use std::path::PathBuf;
@@ -70,8 +71,8 @@ impl SaveJob {
 
     fn join(&mut self) -> io::Result<Written> {
         match self.handle.take() {
-            Some(h) => h.join().unwrap_or_else(|_| Err(io::Error::other("存檔執行緒異常結束"))),
-            None => Err(io::Error::other("存檔已結束")),
+            Some(h) => h.join().unwrap_or_else(|_| Err(io::Error::other(tr("存檔執行緒異常結束")))),
+            None => Err(io::Error::other(tr("存檔已結束"))),
         }
     }
 }

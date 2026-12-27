@@ -1,0 +1,586 @@
+//! Tabs: per-document state, tab bar (top / bottom / left / right), close checklist.
+
+use crate::i18n::{n_, tr};
+use crate::trf;
+use super::*;
+
+/// Document engine of a tab
+pub(super) enum Body {
+    /// Big-file engine (mmap): big and binary files, hex view. LF-only line numbers
+    Big(Doc),
+    /// Editor engine (rope): CR / LF / CRLF line breaks, decoded text
+    Edit(EdDoc),
+    /// Editor document being read in the background
+    Loading(Loading),
+}
+
+pub(super) struct Loading {
+    pub path: PathBuf,
+    pub name: String,
+    pub rx: std::sync::mpsc::Receiver<io::Result<Loaded>>,
+    pub started: Instant,
+    /// Byte offset to put the cursor at (engine switch); applied for UTF-8 only
+    pub cursor: u64,
+}
+
+/// One open document and its view state
+pub(super) struct Tab {
+    /// Stable id (egui ids, pending actions); indices change when tabs move
+    pub id: u64,
+    pub body: Body,
+    pub view: TextView,
+    /// Binary (hex) mode (big-file engine only)
+    pub hex_mode: bool,
+    pub hex: HexView,
+    pub find_all: FindAll,
+    /// Running background save (big-file engine)
+    pub saving: Option<SaveJob>,
+    /// Find-all was stopped when the save started
+    pub save_stopped_search: bool,
+    /// keep_bak at the start of the running save
+    pub save_keep_bak: bool,
+    /// Close the tab once the running save succeeds
+    pub close_after_save: bool,
+    /// Switch engine once the running save succeeds: Some(hex afterwards)
+    pub switch_after_save: Option<bool>,
+    /// Ctrl+N document: no file yet, first save asks for a path
+    pub untitled: bool,
+    /// Quitting: unsaved changes may be dropped (unchecked in the close list)
+    pub discard: bool,
+}
+
+impl Tab {
+    pub fn new(id: u64, body: Body, untitled: bool) -> Self {
+        Tab {
+            id,
+            body,
+            view: TextView::focused(),
+            hex_mode: false,
+            hex: HexView::default(),
+            find_all: FindAll::default(),
+            saving: None,
+            save_stopped_search: false,
+            save_keep_bak: false,
+            close_after_save: false,
+            switch_after_save: None,
+            untitled,
+            discard: false,
+        }
+    }
+
+    pub fn name(&self) -> &str {
+        match &self.body {
+            Body::Big(d) => &d.name,
+            Body::Edit(d) => &d.name,
+            Body::Loading(l) => &l.name,
+        }
+    }
+
+    pub fn path(&self) -> &std::path::Path {
+        match &self.body {
+            Body::Big(d) => &d.path,
+            Body::Edit(d) => &d.path,
+            Body::Loading(l) => &l.path,
+        }
+    }
+
+    /// Big-file document, if this tab uses that engine
+    pub fn big(&self) -> Option<&Doc> {
+        match &self.body {
+            Body::Big(d) => Some(d),
+            _ => None,
+        }
+    }
+
+    pub fn big_mut(&mut self) -> Option<&mut Doc> {
+        match &mut self.body {
+            Body::Big(d) => Some(d),
+            _ => None,
+        }
+    }
+
+    /// Text interface of either engine (None while loading)
+    pub fn text(&self) -> Option<&dyn TextDoc> {
+        match &self.body {
+            Body::Big(d) => Some(d),
+            Body::Edit(d) => Some(d),
+            Body::Loading(_) => None,
+        }
+    }
+
+    pub fn is_editor(&self) -> bool {
+        !matches!(self.body, Body::Big(_))
+    }
+
+    pub fn is_dirty(&self) -> bool {
+        match &self.body {
+            Body::Big(d) => d.buf.is_dirty(),
+            Body::Edit(d) => d.is_dirty(),
+            Body::Loading(_) => false,
+        }
+    }
+
+    /// Tab bar text: name plus save / index / load progress
+    fn label(&self) -> String {
+        if let Some(j) = &self.saving {
+            return trf!("{name}  儲存 {v2}%", name = self.name(), v2 = format!("{:.0}", j.progress() * 100.0));
+        }
+        match &self.body {
+            Body::Big(d) => match d.buf.index_progress() {
+                Some(p) => format!("{}  {:.0}%", d.name, p * 100.0),
+                None => d.name.clone(),
+            },
+            Body::Edit(d) => d.name.clone(),
+            Body::Loading(l) => trf!("{name}  載入中…", name = l.name),
+        }
+    }
+
+    fn tip(&self) -> String {
+        if self.untitled { tr("新文件（尚未存檔）").into() } else { self.path().display().to_string() }
+    }
+}
+/// Where the tab bar is drawn
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum TabPos {
+    Top,
+    Bottom,
+    Left,
+    Right,
+}
+
+impl TabPos {
+    pub const ALL: [(TabPos, &'static str); 4] =
+        [(TabPos::Top, n_("上方")), (TabPos::Bottom, n_("下方")), (TabPos::Left, n_("左側")), (TabPos::Right, n_("右側"))];
+
+    pub fn from_u8(v: u8) -> Self {
+        match v {
+            1 => TabPos::Bottom,
+            2 => TabPos::Left,
+            3 => TabPos::Right,
+            _ => TabPos::Top,
+        }
+    }
+
+    pub fn to_u8(self) -> u8 {
+        self as u8
+    }
+}
+
+/// Closing several tabs (or quitting) with unsaved changes: checked = save
+pub(super) struct CloseList {
+    pub items: Vec<(u64, bool)>,
+    /// true: quit afterwards; false: close these tabs
+    pub quit: bool,
+    /// Clean tabs to close along with the list (close others / close right)
+    pub also: Vec<u64>,
+}
+
+enum TabAction {
+    Activate(usize),
+    Close(usize),
+    CloseOthers(usize),
+    CloseAfter(usize),
+    CopyPath(usize),
+    Reveal(usize),
+    /// Reopen with the other engine (editor <-> big file)
+    Switch(usize),
+    Move(usize, usize),
+}
+
+impl App {
+    pub(super) fn cur(&self) -> Option<&Tab> {
+        self.tabs.get(self.active)
+    }
+
+    pub(super) fn cur_mut(&mut self) -> Option<&mut Tab> {
+        self.tabs.get_mut(self.active)
+    }
+
+    pub(super) fn tab_index(&self, id: u64) -> Option<usize> {
+        self.tabs.iter().position(|t| t.id == id)
+    }
+
+    pub(super) fn focus_editor(&mut self) {
+        if let Some(t) = self.cur_mut() {
+            t.view.focus = true;
+        }
+    }
+
+    pub(super) fn activate(&mut self, i: usize) {
+        if i < self.tabs.len() {
+            self.active = i;
+            self.focus_editor();
+        }
+    }
+
+    /// Add a tab and make it active. An untouched empty "new document" tab is replaced
+    pub(super) fn add_tab(&mut self, body: Body, untitled: bool) -> usize {
+        self.next_id += 1;
+        let tab = Tab::new(self.next_id, body, untitled);
+        let reuse = self.cur().is_some_and(|t| t.untitled && !t.is_dirty() && t.text().is_some_and(|d| d.len() == 0) && t.saving.is_none());
+        if reuse && !untitled {
+            self.tabs[self.active] = tab;
+        } else {
+            self.tabs.push(tab);
+            self.active = self.tabs.len() - 1;
+        }
+        self.active
+    }
+
+    /// Ctrl+N
+    pub(super) fn new_tab(&mut self) {
+        self.next_untitled += 1;
+        let mut d = EdDoc::empty(trf!("新文件 {next_untitled}", next_untitled = self.next_untitled));
+        d.match_case = self.cfg.match_case;
+        self.add_tab(Body::Edit(d), true);
+    }
+
+    /// Ctrl+Tab / Ctrl+Shift+Tab
+    pub(super) fn cycle_tab(&mut self, step: isize) {
+        let n = self.tabs.len() as isize;
+        if n > 1 {
+            self.activate((self.active as isize + step).rem_euclid(n) as usize);
+        }
+    }
+
+    /// Close a tab: asks when unsaved, waits for a running save
+    pub(super) fn request_close_tab(&mut self, i: usize) {
+        let Some(t) = self.tabs.get_mut(i) else { return };
+        if t.saving.is_some() {
+            t.close_after_save = true;
+            self.msg = trf!("「{name}」儲存完成後關閉", name = t.name());
+        } else if t.is_dirty() {
+            self.activate(i);
+            self.pending = Some(Pending::CloseTab(self.tabs[i].id));
+        } else {
+            self.remove_tab(i);
+        }
+    }
+
+    /// Close several tabs: clean ones at once, unsaved ones through the checklist
+    fn request_close_many(&mut self, idx: Vec<usize>) {
+        let ids: Vec<u64> = idx.iter().filter_map(|&i| self.tabs.get(i)).map(|t| t.id).collect();
+        let (dirty, clean): (Vec<u64>, Vec<u64>) = ids.into_iter().partition(|&id| {
+            self.tab_index(id).is_some_and(|i| self.tabs[i].is_dirty() || self.tabs[i].saving.is_some())
+        });
+        if dirty.is_empty() {
+            for id in clean {
+                if let Some(i) = self.tab_index(id) {
+                    self.remove_tab(i);
+                }
+            }
+        } else {
+            self.close_list = Some(CloseList { items: dirty.into_iter().map(|id| (id, true)).collect(), quit: false, also: clean });
+        }
+    }
+
+    pub(super) fn remove_tab(&mut self, i: usize) {
+        if i >= self.tabs.len() {
+            return;
+        }
+        // Dropping the tab stops its find-all and releases its mmap
+        self.tabs[i].find_all.stop();
+        self.tabs.remove(i);
+        if self.active > i || self.active >= self.tabs.len() {
+            self.active = self.active.saturating_sub(1);
+        }
+        self.focus_editor();
+    }
+
+    /// Quit requested: true if it may close now, otherwise the checklist or a wait for saves is set up
+    pub(super) fn request_quit(&mut self) -> bool {
+        let dirty: Vec<u64> = self.tabs.iter().filter(|t| t.is_dirty() && !t.discard).map(|t| t.id).collect();
+        if !dirty.is_empty() {
+            self.close_list = Some(CloseList { items: dirty.into_iter().map(|id| (id, true)).collect(), quit: true, also: Vec::new() });
+            return false;
+        }
+        if self.tabs.iter().any(|t| t.saving.is_some()) {
+            self.quit_after_save = true;
+            self.msg = tr("儲存完成後關閉…").into();
+            return false;
+        }
+        true
+    }
+
+    /// Quit waiting for saves: close once all finished, give up if any failed
+    pub(super) fn poll_quit(&mut self, ctx: &egui::Context) {
+        if !self.quit_after_save || self.tabs.iter().any(|t| t.saving.is_some()) {
+            return;
+        }
+        self.quit_after_save = false;
+        if self.tabs.iter().any(|t| t.is_dirty() && !t.discard) {
+            for t in &mut self.tabs {
+                t.discard = false;
+            }
+            self.msg = tr("有檔案未儲存，已取消關閉").into();
+        } else {
+            self.allow_close = true;
+            ctx.send_viewport_cmd(ViewportCommand::Close);
+        }
+    }
+
+    /// Checklist of unsaved tabs (quit, close others / right)
+    pub(super) fn close_list_dialog(&mut self, ctx: &egui::Context) {
+        let Some(mut list) = self.close_list.take() else { return };
+        let (mut save, mut discard, mut cancel) = (false, false, false);
+        let resp = egui::Modal::new(egui::Id::unique("close_list")).show(ctx, |ui| {
+            ui.set_width(420.0);
+            ui.heading(tr("尚未儲存"));
+            ui.label(tr("以下檔案有未儲存的修改，勾選要儲存的檔案："));
+            ui.add_space(6.0);
+            egui::ScrollArea::vertical().max_height(300.0).show(ui, |ui| {
+                for (id, on) in &mut list.items {
+                    if let Some(t) = self.tabs.iter().find(|t| t.id == *id) {
+                        ui.checkbox(on, t.name()).on_hover_text(t.tip());
+                    }
+                }
+            });
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                save = ui.button(tr("儲存勾選的檔案")).clicked();
+                discard = ui.button(tr("全部不儲存")).clicked();
+                cancel = ui.button(tr("取消")).clicked();
+            });
+        });
+        if cancel || resp.should_close() {
+            return;
+        }
+        if !save && !discard {
+            self.close_list = Some(list);
+            return;
+        }
+        for (id, on) in list.items {
+            let Some(i) = self.tab_index(id) else { continue };
+            if save && on {
+                self.activate(i);
+                if self.tabs[i].saving.is_none() {
+                    self.save(false);
+                }
+                // Not saving now: untitled save dialog cancelled or the save could not start
+                let Some(i) = self.tab_index(id) else { continue };
+                if !list.quit && self.tabs[i].saving.is_some() {
+                    self.tabs[i].close_after_save = true;
+                } else if !list.quit && self.tabs[i].is_editor() && !self.tabs[i].is_dirty() {
+                    // Editor engine saved on this thread
+                    self.remove_tab(i);
+                }
+            } else if list.quit {
+                self.tabs[i].discard = true;
+            } else if self.tabs[i].saving.is_some() {
+                self.tabs[i].close_after_save = true;
+            } else {
+                self.remove_tab(i);
+            }
+        }
+        for id in list.also {
+            if let Some(i) = self.tab_index(id) {
+                self.remove_tab(i);
+            }
+        }
+        if list.quit {
+            if self.tabs.iter().any(|t| t.saving.is_some()) {
+                self.quit_after_save = true;
+                self.msg = tr("儲存完成後關閉…").into();
+            } else if self.tabs.iter().all(|t| !t.is_dirty() || t.discard) {
+                self.allow_close = true;
+                ctx.send_viewport_cmd(ViewportCommand::Close);
+            } else {
+                for t in &mut self.tabs {
+                    t.discard = false;
+                }
+                self.msg = tr("有檔案未儲存，已取消關閉").into();
+            }
+        }
+    }
+
+    /// Tab bar in its configured position (hidden while comparing)
+    pub(super) fn tab_bar_panel(&mut self, ui: &mut egui::Ui) {
+        if self.tabs.is_empty() {
+            return;
+        }
+        // One id per position: egui remembers a panel's size by id, and a side panel
+        // must not inherit the top bar's full width
+        let max_w = (ui.available_width() * 0.5).max(100.0);
+        let action = match self.tab_pos {
+            TabPos::Top => egui::Panel::top("tabs_top").show(ui, |ui| self.tab_bar(ui, false)).inner,
+            TabPos::Bottom => egui::Panel::bottom("tabs_bottom").show(ui, |ui| self.tab_bar(ui, false)).inner,
+            TabPos::Left => egui::Panel::left("tabs_left")
+                .resizable(true)
+                .default_size(200.0)
+                .size_range(100.0..=max_w)
+                .show(ui, |ui| self.tab_bar(ui, true))
+                .inner,
+            TabPos::Right => egui::Panel::right("tabs_right")
+                .resizable(true)
+                .default_size(200.0)
+                .size_range(100.0..=max_w)
+                .show(ui, |ui| self.tab_bar(ui, true))
+                .inner,
+        };
+        if let Some(a) = action {
+            self.tab_action(ui.ctx(), a);
+        }
+    }
+
+    fn tab_bar(&mut self, ui: &mut egui::Ui, vertical: bool) -> Option<TabAction> {
+        let mut action = None;
+        let mut rects = Vec::with_capacity(self.tabs.len());
+        let mut dragging = None;
+        let mut body = |ui: &mut egui::Ui| {
+            let n = self.tabs.len();
+            for (i, t) in self.tabs.iter().enumerate() {
+                let width = vertical.then(|| ui.available_width());
+                let id = ui.scope_id().with(("tab", t.id));
+                let (resp, close) = tab_item(ui, id, &t.label(), t.is_dirty(), i == self.active, width);
+                rects.push(resp.rect);
+                if resp.dragged() && resp.drag_delta() != Vec2::ZERO {
+                    dragging = Some(i);
+                }
+                if close || resp.middle_clicked() {
+                    action = Some(TabAction::Close(i));
+                } else if resp.clicked() {
+                    action = Some(TabAction::Activate(i));
+                }
+                let tip = t.tip();
+                let untitled = t.untitled;
+                let editor = t.is_editor();
+                let loading = matches!(t.body, Body::Loading(_));
+                resp.on_hover_text(tip).context_menu(|ui| {
+                    if ui.button(tr("關閉")).clicked() {
+                        action = Some(TabAction::Close(i));
+                    }
+                    if ui.add_enabled(n > 1, egui::Button::new(tr("關閉其他分頁"))).clicked() {
+                        action = Some(TabAction::CloseOthers(i));
+                    }
+                    let after = if vertical { tr("關閉下方的分頁") } else { tr("關閉右側的分頁") };
+                    if ui.add_enabled(i + 1 < n, egui::Button::new(after)).clicked() {
+                        action = Some(TabAction::CloseAfter(i));
+                    }
+                    ui.separator();
+                    if ui.add_enabled(!untitled, egui::Button::new(tr("複製完整路徑"))).clicked() {
+                        action = Some(TabAction::CopyPath(i));
+                    }
+                    if ui.add_enabled(!untitled, egui::Button::new(tr("在檔案總管中顯示"))).clicked() {
+                        action = Some(TabAction::Reveal(i));
+                    }
+                    ui.separator();
+                    let to = if editor { tr("改用大檔模式開啟") } else { tr("改用編輯器模式開啟") };
+                    if ui.add_enabled(!untitled && !loading, egui::Button::new(to)).clicked() {
+                        action = Some(TabAction::Switch(i));
+                    }
+                });
+            }
+        };
+        if vertical {
+            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 1.0;
+                body(ui);
+            });
+        } else {
+            egui::ScrollArea::horizontal().show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 1.0;
+                    body(ui);
+                });
+            });
+        }
+        // Drag to reorder: move once the pointer passes the middle of another tab
+        // (the middle, not the edge, so tabs of different widths do not swap back and forth)
+        if let (Some(i), Some(p)) = (dragging, ui.ctx().pointer_interact_pos()) {
+            let along = |v: Pos2| if vertical { v.y } else { v.x };
+            let x = along(p);
+            let target = (0..rects.len())
+                .filter(|&j| if j > i { x > along(rects[j].center()) } else { j < i && x < along(rects[j].center()) })
+                .max_by_key(|&j| j.abs_diff(i));
+            if let Some(j) = target {
+                action = Some(TabAction::Move(i, j));
+            }
+        }
+        action
+    }
+
+    fn tab_action(&mut self, ctx: &egui::Context, a: TabAction) {
+        match a {
+            TabAction::Activate(i) => self.activate(i),
+            TabAction::Close(i) => self.request_close_tab(i),
+            TabAction::CloseOthers(i) => self.request_close_many((0..self.tabs.len()).filter(|&j| j != i).collect()),
+            TabAction::CloseAfter(i) => self.request_close_many((i + 1..self.tabs.len()).collect()),
+            TabAction::CopyPath(i) => ctx.copy_text(self.tabs[i].path().display().to_string()),
+            TabAction::Reveal(i) => reveal(self.tabs[i].path()),
+            TabAction::Switch(i) => {
+                let big = self.tabs[i].is_editor();
+                self.switch_engine(i, big, false);
+            }
+            TabAction::Move(i, j) => {
+                let active_id = self.cur().map(|t| t.id);
+                let t = self.tabs.remove(i);
+                self.tabs.insert(j, t);
+                if let Some(i) = active_id.and_then(|id| self.tab_index(id)) {
+                    self.active = i;
+                }
+            }
+        }
+    }
+}
+
+/// Draw one tab: name, then a close slot (dot while unsaved, X on hover). Returns (tab, close clicked)
+fn tab_item(ui: &mut egui::Ui, id: egui::Id, label: &str, dirty: bool, active: bool, width: Option<f32>) -> (egui::Response, bool) {
+    const PAD: f32 = 8.0;
+    const X: f32 = 16.0;
+    let h = ui.spacing().interact_size.y + 6.0;
+    let color = if active { ui.visuals().strong_text_color() } else { ui.visuals().text_color() };
+    let max_text = width.map_or(220.0, |w| (w - PAD * 3.0 - X).max(10.0));
+    let mut job = egui::text::LayoutJob::simple_singleline(label.to_owned(), egui::TextStyle::Button.resolve(ui.style()), color);
+    job.wrap = egui::text::TextWrapping::truncate_at_width(max_text);
+    let galley = ui.painter().layout_job(job);
+    let w = width.unwrap_or(galley.size().x + PAD * 3.0 + X);
+    // Interact with the stable id, not an auto id: auto ids follow position and break dragging after a reorder
+    let (rect, _) = ui.allocate_exact_size(vec2(w, h), Sense::hover());
+    let resp = ui.interact(rect, id, Sense::click_and_drag());
+    let xr = Rect::from_center_size(pos2(rect.right() - PAD - X / 2.0, rect.center().y), vec2(X, X));
+    let xresp = ui.interact(xr, id.with("close"), Sense::click());
+    let v = ui.visuals();
+    let accent = v.selection.bg_fill;
+    let fill = if active {
+        accent.gamma_multiply(0.3)
+    } else if resp.hovered() {
+        v.widgets.hovered.weak_bg_fill
+    } else {
+        Color32::TRANSPARENT
+    };
+    let p = ui.painter();
+    p.rect_filled(rect, 3.0, fill);
+    if active {
+        // Accent edge toward the content
+        let edge = if width.is_some() {
+            Rect::from_min_size(rect.left_top(), vec2(3.0, rect.height()))
+        } else {
+            Rect::from_min_size(pos2(rect.left(), rect.bottom() - 2.0), vec2(rect.width(), 2.0))
+        };
+        p.rect_filled(edge, 0.0, accent);
+    }
+    p.galley(pos2(rect.left() + PAD, rect.center().y - galley.size().y / 2.0), galley, color);
+    if dirty && !xresp.hovered() {
+        p.circle_filled(xr.center(), 4.0, color);
+    } else if xresp.hovered() || resp.hovered() || active {
+        if xresp.hovered() {
+            p.rect_filled(xr, 3.0, v.widgets.hovered.bg_fill);
+        }
+        let (c, r) = (xr.center(), 4.0);
+        let stroke = Stroke::new(1.5, color);
+        p.line_segment([c + vec2(-r, -r), c + vec2(r, r)], stroke);
+        p.line_segment([c + vec2(-r, r), c + vec2(r, -r)], stroke);
+    }
+    (resp, xresp.clicked())
+}
+
+/// Open Explorer with the file selected
+fn reveal(path: &std::path::Path) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let _ = std::process::Command::new("explorer").raw_arg(format!("/select,\"{}\"", path.display())).spawn();
+    }
+    #[cfg(not(windows))]
+    let _ = path;
+}

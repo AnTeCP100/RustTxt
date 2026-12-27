@@ -23,3 +23,6 @@ Desktop.ini
 *.bigfile
 
 /Temp/
+
+# 階段交接紀錄（人工帶到其他電腦，不進版本控制）
+/handoff/

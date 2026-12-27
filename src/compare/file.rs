@@ -1,6 +1,8 @@
 //! Compare-mode load and save data: size / binary checks, encoding detection, decode to UTF-8 into an in-memory buffer;
 //! on save, encode the content back to bytes in the original encoding.
 
+use crate::i18n::tr;
+use crate::trf;
 use super::encoding::{self, Enc, Unmappable};
 use crate::core::buffer::{Buffer, Text};
 use std::fmt;
@@ -34,14 +36,13 @@ pub enum LoadError {
 impl fmt::Display for LoadError {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         match self {
-            LoadError::TooLarge(n) => write!(
-                f,
-                "檔案太大（{:.1} MB），比對模式上限為 {} MB",
-                *n as f64 / (1 << 20) as f64,
-                MAX_BYTES >> 20
-            ),
-            LoadError::TooManyLines(n) => write!(f, "行數太多（{n} 行），比對模式上限為 {MAX_LINES} 行"),
-            LoadError::Binary => write!(f, "這是二進位檔，比對模式只支援文字檔"),
+            LoadError::TooLarge(n) => f.write_str(&trf!(
+                "檔案太大（{size} MB），比對模式上限為 {max} MB",
+                size = format!("{:.1}", *n as f64 / (1 << 20) as f64),
+                max = MAX_BYTES >> 20
+            )),
+            LoadError::TooManyLines(n) => f.write_str(&trf!("行數太多（{n} 行），比對模式上限為 {max} 行", n = n, max = MAX_LINES)),
+            LoadError::Binary => f.write_str(tr("這是二進位檔，比對模式只支援文字檔")),
             LoadError::Io(e) => write!(f, "{e}"),
         }
     }

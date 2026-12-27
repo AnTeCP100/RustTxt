@@ -15,6 +15,8 @@ rfd = "0.18.0"
 similar = { version = "3.2.1", default-features = false, features = ["std"] }
 encoding_rs = "0.8.44"
 chardetng = "1.0.0"
+# Editor-mode text engine: CR / LF / CRLF line breaks only (no Unicode line separators)
+ropey = { version = "1.6", default-features = false, features = ["cr_lines", "simd"] }
 # Syntax highlighting (compare mode): bundled syntaxes; themes from assets/themes.themedump (examples/gen_syntax.rs)
 syntect = { version = "5.3.0", default-features = false, features = ["parsing", "regex-fancy", "default-syntaxes", "dump-load"] }
 
@@ -38,3 +40,5 @@ incremental = true
 
 [target."cfg(windows)".dependencies]
 winreg = "0.56.0"
+# Window handle for bringing the running window to front (single instance); already used by eframe
+raw-window-handle = "0.6"

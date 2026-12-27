@@ -1,5 +1,7 @@
 //! Terminal UI: the view is positioned by byte offset, so scrolling/editing works before the line index is ready.
 
+use crate::i18n::tr;
+use crate::trf;
 use crate::core::doc::{char_width, decode, human, Doc, MAX_LINE_READ};
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use crossterm::style::{Attribute, Print, SetAttribute};
@@ -159,8 +161,8 @@ impl Editor {
         // status bar
         let (text, prompt_x) = if let Some((kind, input)) = &self.prompt {
             let label = match kind {
-                PromptKind::Find => "搜尋",
-                PromptKind::Goto => "跳至行號 (或 50%)",
+                PromptKind::Find => tr("搜尋"),
+                PromptKind::Goto => tr("跳至行號 (或 50%)"),
             };
             let t = format!(" {label}: {input}");
             let x = t.width();
@@ -168,16 +170,16 @@ impl Editor {
         } else {
             let line = d.buf.line_of(d.cursor).map_or("?".into(), |l| (l + 1).to_string());
             let total = d.buf.line_count().map_or("?".into(), |n| n.to_string());
-            let idx = d.buf.index_progress().map_or(String::new(), |p| format!(" | 建立行索引 {:.0}%", p * 100.0));
-            let mut t = format!(
-                " {}{} | 行 {}/{} 欄 {} | {}{}",
-                d.name,
-                if d.buf.is_dirty() { " [+]" } else { "" },
-                line,
-                total,
-                d.col_of(cls, d.cursor) + 1,
-                human(d.buf.len()),
-                idx
+            let idx = d.buf.index_progress().map_or(String::new(), |p| trf!(" | 建立行索引 {v1}%", v1 = format!("{:.0}", p * 100.0)));
+            let mut t = trf!(
+                " {name}{dirty} | 行 {line}/{total} 欄 {col} | {size}{idx}",
+                name = d.name,
+                dirty = if d.buf.is_dirty() { " [+]" } else { "" },
+                line = line,
+                total = total,
+                col = d.col_of(cls, d.cursor) + 1,
+                size = human(d.buf.len()),
+                idx = idx
             );
             if !self.msg.is_empty() {
                 t.push_str(" | ");
@@ -226,7 +228,7 @@ impl Editor {
                     self.doc.set_cursor(s, false);
                 }
                 self.center_on_cursor();
-                self.msg = format!("{m} F3 下一個 / Shift+F3 上一個");
+                self.msg = trf!("{m} F3 下一個 / Shift+F3 上一個", m = m);
             }
             Err(m) => self.msg = m,
         }
@@ -285,7 +287,7 @@ impl Editor {
             KeyCode::Char('q') if ctrl && !alt => {
                 if d.buf.is_dirty() && !was_armed {
                     self.quit_armed = true;
-                    self.msg = "有未儲存的修改！再按一次 Ctrl+Q 放棄並離開".into();
+                    self.msg = tr("有未儲存的修改！再按一次 Ctrl+Q 放棄並離開").into();
                     return false;
                 }
                 return true;
@@ -293,12 +295,12 @@ impl Editor {
             KeyCode::Char('s') if ctrl && !alt => self.msg = d.save(None).unwrap_or_else(|e| e),
             KeyCode::Char('z') if ctrl && !alt => {
                 if !d.undo() {
-                    self.msg = "沒有可復原的動作".into();
+                    self.msg = tr("沒有可復原的動作").into();
                 }
             }
             KeyCode::Char('y') if ctrl && !alt => {
                 if !d.redo() {
-                    self.msg = "沒有可重做的動作".into();
+                    self.msg = tr("沒有可重做的動作").into();
                 }
             }
             KeyCode::Char('f') if ctrl && !alt => self.prompt = Some((PromptKind::Find, d.last_search.clone())),
@@ -369,9 +371,9 @@ pub fn run(path: PathBuf) -> io::Result<()> {
     let t = Instant::now();
     let doc = Doc::open(&path)?;
     let mut ed = Editor::new(doc);
-    ed.msg = format!(
-        "開檔 {:.1} ms | ^S 存檔 ^Q 離開 ^F 搜尋 ^G 跳行 ^Z/^Y 復原/重做",
-        t.elapsed().as_secs_f64() * 1000.0
+    ed.msg = trf!(
+        "開檔 {ms} ms | ^S 存檔 ^Q 離開 ^F 搜尋 ^G 跳行 ^Z/^Y 復原/重做",
+        ms = format!("{:.1}", t.elapsed().as_secs_f64() * 1000.0)
     );
     let mut out = BufWriter::with_capacity(1 << 16, io::stdout());
     terminal::enable_raw_mode()?;

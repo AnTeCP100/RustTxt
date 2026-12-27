@@ -1,5 +1,6 @@
 //! File system helpers for saving (Windows API; conservative fallback on other platforms).
 
+use crate::trf;
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -200,7 +201,7 @@ pub fn replace(target: &Path, tmp: &Path, ignore_merge: bool, keep_bak: bool) ->
             let user_bak = user_bak_path(target);
             backup = match std::fs::copy(target, &user_bak) {
                 Ok(_) => Backup::Kept(user_bak),
-                Err(e) => Backup::Failed(format!("無法建立備份「{}」：{e}", user_bak.display())),
+                Err(e) => Backup::Failed(trf!("無法建立備份「{v1}」：{e}", v1 = user_bak.display(), e = e)),
             };
         }
         std::fs::rename(tmp, target).map(|_| backup).map_err(ReplaceError::Failed)
@@ -214,10 +215,11 @@ pub fn replace(target: &Path, tmp: &Path, ignore_merge: bool, keep_bak: bool) ->
                 // rename overwrites an existing .bak
                 Ok(match std::fs::rename(&bak, &user_bak) {
                     Ok(()) => Backup::Kept(user_bak),
-                    Err(e) => Backup::Failed(format!(
-                        "無法建立備份「{}」：{e}。原檔的備份留在「{}」",
-                        user_bak.display(),
-                        bak.display()
+                    Err(e) => Backup::Failed(trf!(
+                        "無法建立備份「{bak}」：{e}。原檔的備份留在「{kept}」",
+                        bak = user_bak.display(),
+                        e = e,
+                        kept = bak.display()
                     )),
                 })
             }
@@ -229,10 +231,12 @@ pub fn replace(target: &Path, tmp: &Path, ignore_merge: bool, keep_bak: bool) ->
                 // Original was renamed to the backup: rename it back
                 match std::fs::rename(&bak, target) {
                     Ok(()) => Err(ReplaceError::Failed(e)),
-                    Err(e2) => Err(ReplaceError::Stranded(io::Error::other(format!(
-                        "{e}；且無法還原原檔（{e2}）。原本的內容在「{}」，新內容在「{}」",
-                        bak.display(),
-                        tmp.display()
+                    Err(e2) => Err(ReplaceError::Stranded(io::Error::other(trf!(
+                        "{e}；且無法還原原檔（{e2}）。原本的內容在「{old}」，新內容在「{new}」",
+                        e = e,
+                        e2 = e2,
+                        old = bak.display(),
+                        new = tmp.display()
                     )))),
                 }
             }

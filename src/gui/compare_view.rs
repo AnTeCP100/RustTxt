@@ -7,6 +7,8 @@
 //! merge with conflicts holding the base lines; conflicts follow edits of B and count as resolved once their text
 //! differs from the base.
 
+use crate::i18n::tr;
+use crate::trf;
 use super::syntax::{self, Syntax};
 use super::text_view::{Decor, LineDeco, TextView, ViewOpts};
 use super::*;
@@ -211,7 +213,7 @@ impl Decor for PaneDecor<'_> {
 
 impl Pane {
     fn load(path: &Path, enc: Option<Enc>) -> Result<Self, String> {
-        let l = file::load_with(path, enc).map_err(|e| format!("{}：{e}", path.display()))?;
+        let l = file::load_with(path, enc).map_err(|e| trf!("{v1}：{e}", v1 = path.display(), e = e))?;
         let mut doc = Doc::from_buffer(l.buf, path);
         doc.read_only = std::fs::metadata(path).is_ok_and(|m| m.permissions().readonly());
         Ok(Pane {
@@ -237,7 +239,7 @@ impl Pane {
     fn empty() -> Self {
         let p = Path::new("");
         let mut doc = Doc::from_buffer(crate::core::buffer::Buffer::from_bytes(p, Vec::new()), p);
-        doc.name = "（未命名）".into();
+        doc.name = tr("（未命名）").into();
         Pane {
             doc,
             view: TextView::default(),
@@ -607,8 +609,8 @@ impl Compare {
     pub fn merge_status(&self) -> String {
         let Some(m) = &self.merge else { return String::new() };
         let (n, done) = self.conflict_counts();
-        let mut s = if n == 0 { "沒有衝突".to_string() } else { format!("衝突 {n} / 已解決 {done}") };
-        s.push_str(&format!("（自動合併 {} 處）", m.auto));
+        let mut s = if n == 0 { tr("沒有衝突").to_string() } else { trf!("衝突 {n} / 已解決 {done}", n = n, done = done) };
+        s.push_str(&trf!("（自動合併 {auto} 處）", auto = m.auto));
         s
     }
 
@@ -624,7 +626,7 @@ impl Compare {
     pub fn conflict_nav(&mut self, next: bool) -> Option<String> {
         let m = self.merge.as_ref()?;
         if m.conflicts.iter().all(|k| k.resolved) {
-            return Some(if m.conflicts.is_empty() { "沒有衝突".into() } else { "所有衝突都已解決".into() });
+            return Some(if m.conflicts.is_empty() { tr("沒有衝突").into() } else { tr("所有衝突都已解決").into() });
         }
         let p = &self.panes[self.focus];
         let line = self.map_pane(self.focus, 1, p.cursor_line());
@@ -636,7 +638,7 @@ impl Compare {
             open.map(|(i, k)| (i, k.lines.start)).filter(|&(_, l)| l < line).last()
         };
         let Some((i, _)) = target else {
-            return Some(if next { "後面沒有未解決的衝突".into() } else { "前面沒有未解決的衝突".into() });
+            return Some(if next { tr("後面沒有未解決的衝突").into() } else { tr("前面沒有未解決的衝突").into() });
         };
         self.select_conflict(i);
         None
@@ -663,7 +665,7 @@ impl Compare {
     pub fn resolve(&mut self, pick: Pick) -> String {
         let Some(m) = &self.merge else { return String::new() };
         let Some(i) = self.conflict_at_cursor() else {
-            return "游標不在衝突上，請先用「下一個衝突」選一個衝突".into();
+            return tr("游標不在衝突上，請先用「下一個衝突」選一個衝突").into();
         };
         let k = &m.conflicts[i];
         let read = |s: usize, r: &Range<u64>| {
@@ -705,12 +707,12 @@ impl Compare {
         m.b_text = text;
         self.rediff();
         let how = match pick {
-            Pick::Theirs => "左邊",
-            Pick::Mine => "右邊",
-            Pick::TheirsMine => "左邊＋右邊",
-            Pick::MineTheirs => "右邊＋左邊",
+            Pick::Theirs => tr("左邊"),
+            Pick::Mine => tr("右邊"),
+            Pick::TheirsMine => tr("左邊＋右邊"),
+            Pick::MineTheirs => tr("右邊＋左邊"),
         };
-        format!("已用{how}的內容解決衝突（Ctrl+Z 復原）")
+        trf!("已用{how}的內容解決衝突（Ctrl+Z 復原）", how = how)
     }
 
     /// Compare mode without files (2 or 3 panes); each pane is opened separately
@@ -767,7 +769,7 @@ impl Compare {
     /// Open a file in pane s
     pub fn set_file(&mut self, s: usize, path: &Path) -> Result<(), String> {
         if self.is_merge() {
-            return Err("合併模式不能更換檔案".into());
+            return Err(tr("合併模式不能更換檔案").into());
         }
         if file::is_binary(path) {
             self.bin_request = Some((s, path.to_path_buf()));
@@ -973,7 +975,7 @@ impl Compare {
     /// Re-read all files from disk (same encodings), keeping the scroll position
     pub fn reload_all(&mut self) -> Result<(), String> {
         if self.is_merge() {
-            return Err("合併模式不能重新載入（會失去合併結果）".into());
+            return Err(tr("合併模式不能重新載入（會失去合併結果）").into());
         }
         let base = self.base();
         let line = self.panes[base].top_line();
@@ -1019,10 +1021,10 @@ impl Compare {
     fn copy(&mut self, p: usize, from: usize, which: Option<usize>) -> String {
         let (src, dst) = (p + from, p + 1 - from);
         if !self.pairs[p].open {
-            return "請先開啟要比對的兩個檔案".into();
+            return tr("請先開啟要比對的兩個檔案").into();
         }
         if self.panes[dst].doc.read_only {
-            return format!("「{}」是唯讀，無法修改", self.panes[dst].doc.name);
+            return trf!("「{v1}」是唯讀，無法修改", v1 = self.panes[dst].doc.name);
         }
         let hs = &self.pairs[p].diff.hunks;
         let list: Vec<usize> = match which {
@@ -1030,7 +1032,7 @@ impl Compare {
             None => (0..hs.len()).filter(|&i| hs[i].kind != Kind::Equal).collect(),
         };
         if list.is_empty() {
-            return "沒有差異".into();
+            return tr("沒有差異").into();
         }
         let edits: Vec<(u64, u64, Vec<u8>)> = list
             .iter()
@@ -1052,8 +1054,8 @@ impl Compare {
         for (s, pane) in self.panes.iter_mut().enumerate() {
             pane.view.focus = s == dst;
         }
-        let what = if which.is_some() { "這段差異".to_string() } else { format!("全部 {} 處差異", list.len()) };
-        format!("已把{what}複製到{}（Ctrl+Z 復原）", self.side_name(dst))
+        let what = if which.is_some() { tr("這段差異").to_string() } else { trf!("全部 {v1} 處差異", v1 = list.len()) };
+        trf!("已把{what}複製到{v2}（Ctrl+Z 復原）", what = what, v2 = self.side_name(dst))
     }
 
     /// Merge arrows / toolbar: copy to the right (or left) neighbour. Uses the current difference,
@@ -1067,14 +1069,14 @@ impl Compare {
         let p = match (to_right, f) {
             (true, f) if f + 1 < self.panes.len() => f,
             (false, f) if f > 0 => f - 1,
-            _ => return format!("{}的欄沒有{}邊的欄", self.side_name(f), if to_right { "右" } else { "左" }),
+            _ => return trf!("{v1}的欄沒有{v2}邊的欄", v1 = self.side_name(f), v2 = if to_right { tr("右") } else { tr("左") }),
         };
         if all {
             return self.copy(p, from, None);
         }
         match self.hunk_at_cursor(p, f) {
             Some(i) => self.copy(p, from, Some(i)),
-            None => "游標不在差異上，請先選一個差異（F7 / 點連接帶）".into(),
+            None => tr("游標不在差異上，請先選一個差異（F7 / 點連接帶）").into(),
         }
     }
 
@@ -1096,19 +1098,19 @@ impl Compare {
             // The merge result always goes to the output file
             save_as = false;
             let (n, done) = self.conflict_counts();
-            if done < n && !ask(rfd::MessageLevel::Warning, &format!("還有 {} 個衝突未解決，仍要儲存合併結果嗎？", n - done)) {
+            if done < n && !ask(rfd::MessageLevel::Warning, &trf!("還有 {v1} 個衝突未解決，仍要儲存合併結果嗎？", v1 = n - done)) {
                 return Ok(None);
             }
         }
         let p = &self.panes[s];
         if !p.active() {
-            return Err("這一欄沒有內容".into());
+            return Err(tr("這一欄沒有內容").into());
         }
         // Untitled text: always ask for a path
         let save_as = save_as || !p.opened;
         let path = if save_as {
-            let name = if p.opened { p.doc.name.as_str() } else { "未命名.txt" };
-            let mut dlg = rfd::FileDialog::new().set_title("另存新檔").set_file_name(name);
+            let name = if p.opened { p.doc.name.as_str() } else { tr("未命名.txt") };
+            let mut dlg = rfd::FileDialog::new().set_title(tr("另存新檔")).set_file_name(name);
             if let Some(dir) = p.doc.path.parent() {
                 dlg = dlg.set_directory(dir);
             }
@@ -1121,7 +1123,7 @@ impl Compare {
         };
         if p.had_errors && !ask(
             rfd::MessageLevel::Warning,
-            &format!("「{}」讀取時有無法解碼的位元組（已換成 �），存檔後原本的位元組會遺失。\n\n仍要儲存嗎？", p.doc.name),
+            &trf!("「{name}」讀取時有無法解碼的位元組（已換成 �），存檔後原本的位元組會遺失。\n\n仍要儲存嗎？", name = p.doc.name),
         ) {
             return Ok(None);
         }
@@ -1131,19 +1133,20 @@ impl Compare {
             Ok(b) => b,
             Err(u) => {
                 let chars: String = u.chars.iter().collect();
-                let q = format!(
-                    "有 {} 個字元無法以 {} 表示：{chars}\n\n要改用 UTF-8 儲存嗎？（選「否」取消儲存）",
-                    u.count,
-                    enc.name()
+                let q = trf!(
+                    "有 {n} 個字元無法以 {enc} 表示：{chars}\n\n要改用 UTF-8 儲存嗎？（選「否」取消儲存）",
+                    n = u.count,
+                    enc = enc.name(),
+                    chars = chars
                 );
                 if !ask(rfd::MessageLevel::Warning, &q) {
                     return Ok(None);
                 }
                 enc = Enc::UTF8;
-                file::encode(&text, enc).map_err(|_| "儲存失敗：無法編碼".to_string())?
+                file::encode(&text, enc).map_err(|_| tr("儲存失敗：無法編碼").to_string())?
             }
         };
-        std::fs::write(&path, &bytes).map_err(|e| format!("儲存失敗：{}：{e}", path.display()))?;
+        std::fs::write(&path, &bytes).map_err(|e| trf!("儲存失敗：{v1}：{e}", v1 = path.display(), e = e))?;
         let p = &mut self.panes[s];
         p.doc.buf.mark_saved();
         p.doc.name = path.file_name().map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned());
@@ -1163,7 +1166,7 @@ impl Compare {
             }
         }
         let p = &self.panes[s];
-        Ok(Some(format!("已儲存「{}」（{}）", p.doc.name, enc.name())))
+        Ok(Some(trf!("已儲存「{name}」（{v2}）", name = p.doc.name, v2 = enc.name())))
     }
 
     /// Ask to save each modified pane in `sides`; false = the user cancelled (or saving failed)
@@ -1175,7 +1178,7 @@ impl Compare {
             let r = rfd::MessageDialog::new()
                 .set_level(rfd::MessageLevel::Warning)
                 .set_title("BigEdit")
-                .set_description(format!("「{}」有未儲存的修改，要先儲存嗎？", self.panes[s].label()))
+                .set_description(trf!("「{v1}」有未儲存的修改，要先儲存嗎？", v1 = self.panes[s].label()))
                 .set_buttons(rfd::MessageButtons::YesNoCancel)
                 .show();
             match r {
@@ -1272,7 +1275,7 @@ impl Compare {
 
     pub fn title(&self) -> String {
         if !self.panes.iter().any(|p| p.opened) {
-            return "比對模式".into();
+            return tr("比對模式").into();
         }
         self.panes.iter().map(Pane::label).collect::<Vec<_>>().join(" ↔ ")
     }
@@ -1305,15 +1308,15 @@ impl Compare {
     /// "差異 3 / 12" or "差異 12 處"
     pub fn position_text(&self) -> String {
         if !self.any_pair_open() {
-            return "請貼上文字或開啟檔案".into();
+            return tr("請貼上文字或開啟檔案").into();
         }
         let ch = self.changes();
         if ch.is_empty() {
-            return "內容相同".into();
+            return tr("內容相同").into();
         }
         match self.current().and_then(|c| ch.iter().position(|&d| d == c)) {
-            Some(k) => format!("差異 {} / {}", k + 1, ch.len()),
-            None => format!("差異 {} 處", ch.len()),
+            Some(k) => trf!("差異 {v1} / {v2}", v1 = k + 1, v2 = ch.len()),
+            None => trf!("差異 {v1} 處", v1 = ch.len()),
         }
     }
 
@@ -1323,13 +1326,13 @@ impl Compare {
         }
         let mut s = self.position_text();
         if self.panes.len() == 3 {
-            let part = |p: &Pair| if p.open { format!("{} 處", p.changes()) } else { "未開啟".into() };
-            s.push_str(&format!("（左↔中 {}、中↔右 {}）", part(&self.pairs[0]), part(&self.pairs[1])));
+            let part = |p: &Pair| if p.open { trf!("{v1} 處", v1 = p.changes()) } else { tr("未開啟").into() };
+            s.push_str(&trf!("（左↔中 {v1}、中↔右 {v2}）", v1 = part(&self.pairs[0]), v2 = part(&self.pairs[1])));
         }
         let ms: f64 = self.pairs.iter().map(|p| p.ms).sum();
-        s.push_str(&format!("   比對 {ms:.1} ms"));
+        s.push_str(&trf!("   比對 {ms} ms", ms = format!("{:.1}", ms)));
         if self.pairs.iter().any(|p| p.diff.timed_out) {
-            s.push_str("   （比對逾時，結果可能不是最精簡）");
+            s.push_str(tr("   （比對逾時，結果可能不是最精簡）"));
         }
         s
     }
@@ -1363,8 +1366,8 @@ impl Compare {
                 self.select(d, true);
                 None
             }
-            None if n == Nav::Next => Some("已經是最後一個差異".into()),
-            None => Some("已經是第一個差異".into()),
+            None if n == Nav::Next => Some(tr("已經是最後一個差異").into()),
+            None => Some(tr("已經是第一個差異").into()),
         }
     }
 
@@ -1480,7 +1483,7 @@ impl Compare {
                 ui.painter().text(
                     body.center(),
                     egui::Align2::CENTER_CENTER,
-                    "直接貼上或輸入文字\n或按標題列的資料夾按鈕、把檔案拖放到這一欄",
+                    tr("直接貼上或輸入文字\n或按標題列的資料夾按鈕、把檔案拖放到這一欄"),
                     egui::FontId::proportional(15.0),
                     ui.visuals().weak_text_color(),
                 );
@@ -1519,7 +1522,7 @@ impl Compare {
             let x = r.center().x + dx;
             p.line_segment([pos2(x, r.top() + 7.0), pos2(x, r.bottom() - 7.0)], Stroke::new(1.0, col));
         }
-        let resp = resp.on_hover_text("拖曳調整欄寬，按兩下恢復等寬");
+        let resp = resp.on_hover_text(tr("拖曳調整欄寬，按兩下恢復等寬"));
         if active {
             ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
         }
@@ -1537,7 +1540,7 @@ impl Compare {
 
     /// File dialog for pane s
     pub fn open_dialog(&mut self, s: usize) -> Result<(), String> {
-        let title = format!("開啟{}的檔案", self.side_name(s));
+        let title = trf!("開啟{v1}的檔案", v1 = self.side_name(s));
         let mut dlg = rfd::FileDialog::new().set_title(title);
         if let Some(dir) = self.panes.iter().filter(|p| p.opened).find_map(|p| p.doc.path.parent()) {
             dlg = dlg.set_directory(dir);
@@ -1560,7 +1563,7 @@ impl Compare {
             // Encoding dropdown first (right), then buttons and the name in the remaining space (name truncates)
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.add_space(4.0);
-                if p.active() && !merging && super::widgets::close_button(ui).on_hover_text(format!("關閉{name_of_side}的檔案")).clicked() {
+                if p.active() && !merging && super::widgets::close_button(ui).on_hover_text(trf!("關閉{name_of_side}的檔案", name_of_side = name_of_side)).clicked() {
                     chosen = Some(HeadAction::Close);
                 }
                 // Narrow panes drop the encoding dropdown, then the read-only toggle
@@ -1577,15 +1580,15 @@ impl Compare {
                             }
                         })
                         .response
-                        .on_hover_text("以其他編碼重新讀取");
+                        .on_hover_text(tr("以其他編碼重新讀取"));
                 }
                 ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                     ui.add_space(2.0);
-                    let tip = format!("開啟{name_of_side}的檔案…");
+                    let tip = trf!("開啟{name_of_side}的檔案…", name_of_side = name_of_side);
                     if !merging && super::toolbar::tool_button(ui, super::icons::FOLDER_OPEN, &tip, true, false).clicked() {
                         chosen = Some(HeadAction::Open);
                     }
-                    let save_tip = format!("儲存{name_of_side}的檔案 (Ctrl+S)");
+                    let save_tip = trf!("儲存{name_of_side}的檔案 (Ctrl+S)", name_of_side = name_of_side);
                     if super::toolbar::tool_button(ui, super::icons::FLOPPY_DISK, &save_tip, p.dirty() || (!p.opened && p.active()), false).clicked() {
                         chosen = Some(HeadAction::Save);
                     }
@@ -1607,15 +1610,15 @@ impl Compare {
                         }
                     });
                     if p.missing {
-                        ui.colored_label(ui.visuals().warn_fg_color, "（不存在）").on_hover_text("檔案不存在，當作空白內容");
+                        ui.colored_label(ui.visuals().warn_fg_color, tr("（不存在）")).on_hover_text(tr("檔案不存在，當作空白內容"));
                     }
                     if p.had_errors {
                         ui.colored_label(ui.visuals().warn_fg_color, "⚠")
-                            .on_hover_text("有無法解碼的位元組，已換成 �，存回時會改變檔案。\n可試著改用其他編碼。");
+                            .on_hover_text(tr("有無法解碼的位元組，已換成 �，存回時會改變檔案。\n可試著改用其他編碼。"));
                     }
                     if show_ro {
-                        let tip = if p.doc.read_only { "唯讀：點一下改為可編輯" } else { "點一下設為唯讀" };
-                        let ro = egui::RichText::new("唯讀").size(12.0);
+                        let tip = if p.doc.read_only { tr("唯讀：點一下改為可編輯") } else { tr("點一下設為唯讀") };
+                        let ro = egui::RichText::new(tr("唯讀")).size(12.0);
                         let ro = if p.doc.read_only { ro.color(ui.visuals().warn_fg_color) } else { ro.weak() };
                         if ui.add(egui::Button::new(ro).frame_when_inactive(false)).on_hover_text(tip).clicked() {
                             chosen = Some(HeadAction::ReadOnly);
@@ -1690,7 +1693,7 @@ impl Compare {
                 let r = Rect::from_center_size(pos2(x, y), vec2(size, size));
                 let resp = ui
                     .interact(r, ui.scope_id().with(("cmp_merge", k, i, from)), Sense::click())
-                    .on_hover_text(if from == 0 { "複製到右邊" } else { "複製到左邊" });
+                    .on_hover_text(if from == 0 { tr("複製到右邊") } else { tr("複製到左邊") });
                 let bg = if resp.hovered() { c.mark(kind) } else { ui.visuals().panel_fill };
                 let fg = if resp.hovered() { Color32::WHITE } else { c.mark(kind) };
                 painter.rect(r, 3.0, bg, Stroke::new(1.0, c.mark(kind)), egui::StrokeKind::Inside);
@@ -1804,9 +1807,9 @@ impl Compare {
 /// "左邊" / "中間" / "右邊" for pane s of n
 pub(crate) fn side_name(s: usize, n: usize) -> &'static str {
     match (s, n) {
-        (0, _) => "左邊",
-        (1, 3) => "中間",
-        _ => "右邊",
+        (0, _) => tr("左邊"),
+        (1, 3) => tr("中間"),
+        _ => tr("右邊"),
     }
 }
 

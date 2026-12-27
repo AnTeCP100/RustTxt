@@ -166,5 +166,44 @@ pub fn bench(path: &Path) -> io::Result<()> {
     );
     drop(b);
     std::fs::remove_file(&out)?;
+    bench_editor(path)
+}
+
+/// Editor mode (ropey): load cost decides the editor size limit
+fn bench_editor(path: &Path) -> io::Result<()> {
+    use crate::core::rope_doc::{self, EdDoc};
+    use crate::core::textdoc::TextDoc;
+    let ms = |t: Instant| t.elapsed().as_secs_f64() * 1000.0;
+    println!("---- 編輯器模式 (ropey) ----");
+    let size = std::fs::metadata(path)?.len();
+    if size > 300 << 20 {
+        println!("略過：檔案超過 300 MB");
+        return Ok(());
+    }
+    let t = Instant::now();
+    let mut d = EdDoc::new(path, rope_doc::load(path)?);
+    let el = t.elapsed().as_secs_f64();
+    println!("{}{:>10.2} ms   {} 行, {:.2} GB/s, {}", pad("載入 (讀檔+偵測+解碼+建樹)", 28), el * 1000.0, d.line_count().unwrap(), size as f64 / el / 1e9, d.enc.name());
+    let t = Instant::now();
+    let mid = d.offset_of_line(d.line_count().unwrap() / 2).unwrap();
+    println!("{}{:>10.4} ms", pad("跳到中間行", 28), ms(t));
+    d.set_cursor(mid, false);
+    let t = Instant::now();
+    for _ in 0..10_000 {
+        d.insert(b"x");
+    }
+    println!("{}{:>10.2} ms", pad("中間連續輸入 10000 字", 28), ms(t));
+    d.last_search = "NOT-THERE-XYZ".into();
+    let t = Instant::now();
+    let r = d.find_next(false);
+    let el = t.elapsed().as_secs_f64();
+    println!("{}{:>10.2} ms   {:.2} GB/s  {}", pad("搜尋 (無結果)", 28), el * 1000.0, size as f64 / el / 1e9, r.is_err());
+    let out = path.with_extension("bench_ed.tmp");
+    let t = Instant::now();
+    let enc = d.enc;
+    d.write(&out, enc, None, false).map_err(|_| io::Error::other("save failed"))?;
+    let el = t.elapsed().as_secs_f64();
+    println!("{}{:>10.2} ms   {:.2} GB/s", pad("另存新檔 (UTF-8)", 28), el * 1000.0, size as f64 / el / 1e9);
+    std::fs::remove_file(&out)?;
     Ok(())
 }

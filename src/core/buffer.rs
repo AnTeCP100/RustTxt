@@ -7,6 +7,8 @@
 //!   so line <-> offset conversion scans at most one chunk.
 
 use crate::core::pattern::Pattern;
+use crate::i18n::tr;
+use crate::trf;
 use memchr::{memchr, memchr_iter, memrchr};
 use memmap2::Mmap;
 use std::fs::{self, File};
@@ -798,7 +800,7 @@ impl Text {
             // Write in 1 MiB units: responsive progress and cancel
             while !d.is_empty() {
                 if ctl.cancel.load(Ordering::Relaxed) {
-                    return Err(io::Error::new(io::ErrorKind::Interrupted, "已取消"));
+                    return Err(io::Error::new(io::ErrorKind::Interrupted, tr("已取消")));
                 }
                 let t = (CHUNK - fill).min(d.len());
                 w.write_all(&d[..t])?;
@@ -892,11 +894,11 @@ impl Buffer {
         if self.in_memory() {
             // In-memory content may not be the file's bytes (e.g. decoded UTF-8), so it cannot switch to mapping the written file
             w.discard();
-            return Err(CommitError::Other(io::Error::other("記憶體緩衝區不能用 commit_save 存檔")));
+            return Err(CommitError::Other(io::Error::other(tr("記憶體緩衝區不能用 commit_save 存檔"))));
         }
         if w.version != self.version {
             w.discard();
-            return Err(CommitError::Other(io::Error::other("存檔期間文件被修改，已取消這次存檔")));
+            return Err(CommitError::Other(io::Error::other(tr("存檔期間文件被修改，已取消這次存檔"))));
         }
         // Windows cannot replace a mapped file: release the mmap first
         self.stop_indexer();
@@ -948,9 +950,11 @@ impl Buffer {
                 self.file = src.clone();
                 self.adopt(&src, w.prefix).map_err(CommitError::Other)?;
                 self.dirty = true;
-                Err(CommitError::Other(io::Error::other(format!(
-                    "{e}；而且無法重新讀取原檔（{re}）。目前的內容已保存在「{}」，可用另存新檔存到別處",
-                    src.display()
+                Err(CommitError::Other(io::Error::other(trf!(
+                    "{e}；而且無法重新讀取原檔（{re}）。目前的內容已保存在「{path}」，可用另存新檔存到別處",
+                    e = e,
+                    re = re,
+                    path = src.display()
                 ))))
             }
         }

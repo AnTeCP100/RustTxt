@@ -1,28 +1,32 @@
 //! Dialogs: discard-changes confirmation, background save completion, about
 
+use crate::i18n::tr;
+use crate::trf;
 use super::*;
 
 impl App {
     pub(super) fn confirm_dialog(&mut self, ctx: &egui::Context) {
-        if self.pending.is_none() {
+        let Some(Pending::CloseTab(id)) = self.pending else { return };
+        let Some(i) = self.tab_index(id) else {
+            self.pending = None;
             return;
-        }
+        };
         let mut choice = None; // Some(true) = save, Some(false) = don't save
         let mut cancel = false;
-        let name = self.doc.as_ref().map_or(String::new(), |d| d.name.clone());
+        let name = self.tabs[i].name().to_string();
         let resp = egui::Modal::new(egui::Id::unique("confirm")).show(ctx, |ui| {
             ui.set_width(320.0);
-            ui.heading("尚未儲存");
-            ui.label(format!("「{name}」有未儲存的修改，要先儲存嗎？"));
+            ui.heading(tr("尚未儲存"));
+            ui.label(trf!("「{name}」有未儲存的修改，要先儲存嗎？", name = name));
             ui.add_space(8.0);
             ui.horizontal(|ui| {
-                if ui.button("儲存").clicked() {
+                if ui.button(tr("儲存")).clicked() {
                     choice = Some(true);
                 }
-                if ui.button("不儲存").clicked() {
+                if ui.button(tr("不儲存")).clicked() {
                     choice = Some(false);
                 }
-                if ui.button("取消").clicked() {
+                if ui.button(tr("取消")).clicked() {
                     cancel = true;
                 }
             });
@@ -32,42 +36,48 @@ impl App {
             return;
         }
         let Some(save) = choice else { return };
+        self.pending = None;
         if save {
+            self.activate(i);
             self.save(false);
-            // Background save: open / close only after success; give up if it never started (e.g. disk full)
-            self.after_save = if self.saving.is_some() { self.pending.take() } else { None };
-            self.pending = None;
+            // Background save: close only after success; nothing if it never started (dialog cancelled, disk full)
+            if let Some(t) = self.tabs.get_mut(i).filter(|t| t.saving.is_some()) {
+                t.close_after_save = true;
+            } else if self.tabs.get(i).is_some_and(|t| t.is_editor() && !t.is_dirty()) {
+                // Editor engine saved on this thread
+                self.remove_tab(i);
+            }
             return;
         }
-        if let Some(p) = self.pending.take() {
-            self.run_pending(p, ctx);
-        }
+        self.remove_tab(i);
     }
 
-    pub(super) fn run_pending(&mut self, p: Pending, ctx: &egui::Context) {
-        match p {
-            Pending::Open(p) => self.open_path(p),
-            Pending::Quit => {
-                self.allow_close = true;
-                ctx.send_viewport_cmd(ViewportCommand::Close);
+    /// Finish background saves of all tabs
+    pub(super) fn poll_save(&mut self, ctx: &egui::Context) {
+        let mut i = 0;
+        while i < self.tabs.len() {
+            if !self.poll_save_tab(i, ctx) {
+                i += 1;
             }
         }
     }
 
-    /// When the background save finishes writing, replace the original on the main thread
-    pub(super) fn poll_save(&mut self, ctx: &egui::Context) {
-        let Some(job) = self.saving.as_mut() else { return };
+    /// When tab i's background save finishes writing, replace the original on the main thread.
+    /// Returns true if the tab was closed (close_after_save)
+    fn poll_save_tab(&mut self, i: usize, ctx: &egui::Context) -> bool {
+        let t = &mut self.tabs[i];
+        let Some(job) = t.saving.as_mut() else { return false };
         let Some(r) = job.poll() else {
             ctx.request_repaint_after(Duration::from_millis(50));
-            return;
+            return false;
         };
         let started = job.started();
-        self.saving = None;
+        t.saving = None;
         // Find-all started during the save holds the old file's mmap; stop it before replacing
-        let stopped = self.stop_find_job();
-        let Some(d) = self.doc.as_mut() else { return };
+        let stopped = t.find_all.stop();
+        let Body::Big(d) = &mut t.body else { return false };
         // Use the keep-.bak setting from when the save started
-        let keep_bak = self.save_keep_bak;
+        let keep_bak = t.save_keep_bak;
         let r = r.map(|mut w| {
             w.keep_bak = keep_bak;
             w
@@ -78,90 +88,130 @@ impl App {
             let go = rfd::MessageDialog::new()
                 .set_level(rfd::MessageLevel::Warning)
                 .set_title("BigEdit")
-                .set_description(format!(
-                    "無法取代原檔：{}\n\n可能是無法保留原檔的屬性（權限、擁有者等設定）。\n\
-                     仍要儲存嗎？新檔案會改用資料夾的預設權限。",
-                    msg.trim_start_matches("儲存失敗: ")
+                .set_description(trf!(
+                    "無法取代原檔：{msg}\n\n可能是無法保留原檔的屬性（權限、擁有者等設定）。\n仍要儲存嗎？新檔案會改用資料夾的預設權限。",
+                    msg = msg.trim_start_matches(tr("儲存失敗: "))
                 ))
-                .set_buttons(rfd::MessageButtons::YesNo)
                 .show();
             res = if go == rfd::MessageDialogResult::Yes {
                 d.finish_save(Ok(w), started, true)
             } else {
                 w.discard();
-                Err(crate::core::doc::SaveFail { msg: "已取消儲存，檔案未變更".into(), retry: None })
+                Err(crate::core::doc::SaveFail { msg: tr("已取消儲存，檔案未變更").into(), retry: None })
             };
         }
         match res.map_err(|f| f.msg) {
             Ok(m) => {
+                t.untitled = false;
                 self.msg = m;
-                if self.save_stopped_search || stopped {
-                    self.msg.push_str("（已停止進行中的搜尋全部）");
+                if t.save_stopped_search || stopped {
+                    self.msg.push_str(tr("（已停止進行中的搜尋全部）"));
                 }
-                if let Some(p) = self.after_save.take() {
-                    self.run_pending(p, ctx);
+                if t.close_after_save {
+                    self.remove_tab(i);
+                    return true;
+                }
+                if let Some(hex) = t.switch_after_save.take() {
+                    let big = t.is_editor();
+                    self.reopen(i, big, hex);
                 }
             }
             Err(e) => {
                 self.msg = e;
-                if self.after_save.take().is_some() {
-                    self.msg.push_str("。未儲存成功，已取消後續動作");
+                t.switch_after_save = None;
+                if std::mem::take(&mut t.close_after_save) {
+                    self.msg.push_str(tr("。未儲存成功，分頁未關閉"));
                 }
             }
         }
+        false
     }
 
     pub(super) fn settings_dialog(&mut self, ctx: &egui::Context) {
-        let Some(mut shell_on) = self.settings_dlg else { return };
+        let Some((mut shell_on, mut single, mut lang, mut editor_mb)) = self.settings_dlg.clone() else { return };
         let (mut save, mut cancel) = (false, false);
         let resp = egui::Modal::new(egui::Id::unique("settings")).show(ctx, |ui| {
-            ui.set_width(420.0);
-            ui.heading("設定");
-            ui.add_space(8.0);
-            ui.checkbox(&mut shell_on, "加入檔案總管右鍵選單").on_hover_text(
-                "Open with BigEdit / Queue for Comparison / Compare File / Clear Comparison Queue\n只影響目前的使用者，儲存後立即生效",
-            );
-            ui.add_space(8.0);
-            ui.label("比對佇列：");
-            let q = crate::shell::queue();
-            if q.is_empty() {
-                ui.label(egui::RichText::new("（空的）").weak());
-            }
-            for p in &q {
-                ui.label(egui::RichText::new(p.display().to_string()).monospace());
-            }
-            if ui.add_enabled(!q.is_empty(), egui::Button::new("清除佇列")).clicked() {
-                if let Err(e) = crate::shell::clear_queue() {
-                    self.msg = format!("無法清除比對佇列：{e}");
-                }
-            }
-            ui.add_space(8.0);
-            if let Some(p) = crate::settings::path() {
-                ui.label(egui::RichText::new(format!("設定檔：{}", p.display())).weak().small());
-            }
-            ui.add_space(8.0);
-            ui.horizontal(|ui| {
-                save = ui.button("  儲存  ").clicked();
-                cancel = ui.button("  取消  ").clicked();
+            ui.set_width(520.0);
+            ui.heading(tr("設定"));
+            ui.add_space(6.0);
+            settings_section(ui, tr("一般"), |ui| {
+                ui.label(tr("介面語言"));
+                let name = |code: &str| match crate::i18n::Lang::from_code(code) {
+                    Some(l) => crate::i18n::Lang::ALL.iter().find(|(x, _)| *x == l).map_or("", |(_, n)| *n),
+                    None => tr("自動（依 Windows 語言）"),
+                };
+                egui::ComboBox::from_id_salt("lang").width(220.0).selected_text(name(&lang)).show_ui(ui, |ui| {
+                    ui.selectable_value(&mut lang, "auto".to_string(), tr("自動（依 Windows 語言）"));
+                    for (l, n) in crate::i18n::Lang::ALL {
+                        ui.selectable_value(&mut lang, l.code().to_string(), n);
+                    }
+                });
+                ui.end_row();
+                ui.label(tr("開檔方式"));
+                ui.checkbox(&mut single, tr("使用已開啟的視窗")).on_hover_text(tr("從檔案總管或其他程式開檔時，加到目前視窗的新分頁。比對與合併（SVN）一律另開視窗。"));
+                ui.end_row();
             });
-        });
-        self.settings_dlg = Some(shell_on);
+            settings_section(ui, tr("開檔"), |ui| {
+                ui.label(tr("編輯器模式上限"));
+                ui.add(egui::DragValue::new(&mut editor_mb).range(1..=crate::settings::MAX_EDITOR_MB).suffix(" MB")).on_hover_text(tr("小於這個大小用編輯器模式（CR / LF / CRLF 都算換行）；更大的檔案和二進位檔用大檔模式，任何大小都能立即開啟。只影響之後開啟的檔案。"));
+                ui.end_row();
+            });
+            settings_section(ui, tr("檔案總管"), |ui| {
+                ui.label(tr("右鍵選單"));
+                ui.checkbox(&mut shell_on, tr("加入檔案總管右鍵選單")).on_hover_text(tr("Open with BigEdit、Queue for Comparison、Compare File、Clear Comparison Queue。只影響目前的使用者。"));
+                ui.end_row();
+                ui.label(tr("比對佇列"));
+                ui.vertical(|ui| {
+                    let q = crate::shell::queue();
+                    if q.is_empty() {
+                        ui.label(egui::RichText::new(tr("（空的）")).weak());
+                    }
+                    for p in &q {
+                        ui.label(egui::RichText::new(p.display().to_string()).monospace());
+                    }
+                    if ui.add_enabled(!q.is_empty(), egui::Button::new(tr("清除佇列"))).clicked() {
+                        if let Err(e) = crate::shell::clear_queue() {
+                            self.msg = trf!("無法清除比對佇列：{e}", e = e);
+                        }
+                    }
+                });
+                ui.end_row();
+            });
+            ui.add_space(4.0);
+            ui.separator();
+            ui.horizontal(|ui| {
+                if let Some(p) = crate::settings::path() {
+                    ui.label(egui::RichText::new(trf!("設定檔：{v1}", v1 = p.display())).weak().small()).on_hover_text(p.display().to_string());
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    // Right to left: Cancel ends up rightmost
+                    cancel = ui.button(format!("  {}  ", tr("取消"))).clicked();
+                    save = ui.button(format!("  {}  ", tr("儲存"))).clicked();
+                });
+            });
+        });        self.settings_dlg = Some((shell_on, single, lang.clone(), editor_mb));
         if save {
+            // Language applies at once: every label is looked up each frame
+            crate::i18n::set(crate::i18n::resolve(&lang));
+            self.cfg.lang = lang;
+            self.cfg.editor_max_mb = editor_mb;
+            // Read by each new process at start-up, so it applies to the next file opened
+            self.cfg.single_instance = single;
             if shell_on != crate::shell::is_registered() {
                 let (res, done) = if shell_on {
-                    (crate::shell::register(), "已加入右鍵選單")
+                    (crate::shell::register(), tr("已加入右鍵選單"))
                 } else {
-                    (crate::shell::unregister(), "已移除右鍵選單")
+                    (crate::shell::unregister(), tr("已移除右鍵選單"))
                 };
                 self.msg = match res {
-                    Ok(()) => format!("{done}，立即生效"),
-                    Err(e) => format!("無法更新右鍵選單：{e}"),
+                    Ok(()) => trf!("{done}，立即生效", done = done),
+                    Err(e) => trf!("無法更新右鍵選單：{e}", e = e),
                 };
             }
         }
         if save || cancel || resp.should_close() {
             self.settings_dlg = None;
-            self.view.focus = true;
+            self.focus_editor();
         }
     }
 
@@ -185,20 +235,31 @@ impl App {
                 ui.add(egui::Image::new(&tex).fit_to_exact_size(vec2(72.0, 72.0)));
                 ui.add_space(4.0);
                 ui.heading("BigEdit");
-                ui.label(format!("版本 {VERSION}"));
+                ui.label(trf!("版本 {VERSION}", VERSION = VERSION));
                 ui.add_space(8.0);
-                ui.label("大檔案文字 / 二進位編輯器");
+                ui.label(tr("大檔案文字 / 二進位編輯器"));
                 ui.add_space(8.0);
-                ui.label(egui::RichText::new("使用 Rust 與 egui 製作").weak());
+                ui.label(egui::RichText::new(tr("使用 Rust 與 egui 製作")).weak());
                 ui.add_space(8.0);
-                if ui.button("  確定  ").clicked() {
+                if ui.button(format!("  {}  ", tr("確定"))).clicked() {
                     close = true;
                 }
             });
         });
         if close || resp.should_close() {
             self.about_open = false;
-            self.view.focus = true;
+            self.focus_editor();
         }
     }
 }
+
+/// Titled group of the settings dialog: a two-column grid (name | control)
+fn settings_section(ui: &mut egui::Ui, title: &str, body: impl FnOnce(&mut egui::Ui)) {
+    ui.add_space(6.0);
+    ui.label(egui::RichText::new(title).strong());
+    egui::Frame::group(ui.style()).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        egui::Grid::new(("settings", title)).num_columns(2).spacing([16.0, 10.0]).min_col_width(110.0).show(ui, body);
+    });
+}
+

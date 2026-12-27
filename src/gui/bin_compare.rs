@@ -1,6 +1,8 @@
 //! Binary compare view: two hex panes side by side, offset to offset, synchronized scrolling,
 //! difference navigation and an overview bar. Read-only.
 
+use crate::i18n::tr;
+use crate::trf;
 use super::compare_view::{bin_colors, Nav};
 use super::hex::{HexCmp, HexView, BPR};
 use super::*;
@@ -28,7 +30,7 @@ impl BinPane {
     /// Open a file, or an empty pane for None
     fn open(path: Option<&PathBuf>) -> Result<Self, String> {
         let (mut doc, opened) = match path {
-            Some(p) => (Doc::open(p).map_err(|e| format!("{}：{e}", p.display()))?, true),
+            Some(p) => (Doc::open(p).map_err(|e| trf!("{v1}：{e}", v1 = p.display(), e = e))?, true),
             None => {
                 let p = Path::new("");
                 let mut b = crate::core::buffer::Buffer::from_bytes(p, Vec::new());
@@ -44,7 +46,7 @@ impl BinPane {
 
     fn label(&self) -> String {
         if !self.opened {
-            return "（未開啟）".into();
+            return tr("（未開啟）").into();
         }
         self.title.clone().unwrap_or_else(|| self.doc.name.clone())
     }
@@ -71,7 +73,7 @@ pub(crate) struct BinCompare {
 impl BinCompare {
     /// Two panes; None = empty pane
     pub fn open(paths: &[Option<PathBuf>], match_case: bool) -> Result<Self, String> {
-        let [a, b] = paths else { return Err("二進位比對只支援 2 個檔案".into()) };
+        let [a, b] = paths else { return Err(tr("二進位比對只支援 2 個檔案").into()) };
         let mut panes = [BinPane::open(a.as_ref())?, BinPane::open(b.as_ref())?];
         for p in &mut panes {
             p.doc.match_case = match_case;
@@ -129,47 +131,47 @@ impl BinCompare {
     }
 
     pub fn title(&self) -> String {
-        format!("{} ↔ {}（二進位）", self.panes[0].label(), self.panes[1].label())
+        trf!("{v1} ↔ {v2}（二進位）", v1 = self.panes[0].label(), v2 = self.panes[1].label())
     }
 
     /// "左邊" / "右邊" of the first empty pane
     fn empty_side(&self) -> Option<&'static str> {
-        (0..2).find(|&s| !self.panes[s].opened).map(|s| ["左邊", "右邊"][s])
+        (0..2).find(|&s| !self.panes[s].opened).map(|s| [tr("左邊"), tr("右邊")][s])
     }
 
     pub fn status(&self) -> String {
         let Some(diff) = &self.diff else {
-            let side = self.empty_side().unwrap_or("另一邊");
-            return format!("請開啟{side}的檔案：拖放到該欄，或用「檔案 → 開啟{side}的檔案…」");
+            let side = self.empty_side().unwrap_or(tr("另一邊"));
+            return trf!("請開啟{side}的檔案：拖放到該欄，或用「檔案 → 開啟{side2}的檔案…」", side = side, side2 = side);
         };
         let st = diff.state();
         let mut s = if let Some(e) = &st.error {
-            format!("比對失敗：{e}")
+            trf!("比對失敗：{e}", e = e)
         } else if !st.done {
             let total = diff.len[0].min(diff.len[1]).max(1);
-            format!("比對中 {:.0}%，已找到 {} 處差異", st.scanned as f64 * 100.0 / total as f64, st.ranges.len())
+            trf!("比對中 {v1}%，已找到 {v2} 處差異", v1 = format!("{:.0}", st.scanned as f64 * 100.0 / total as f64), v2 = st.ranges.len())
         } else if st.ranges.is_empty() {
-            "檔案內容完全相同".into()
+            tr("檔案內容完全相同").into()
         } else {
-            format!("差異 {} 處，共 {} bytes 不同", st.ranges.len(), st.diff_bytes)
+            trf!("差異 {v1} 處，共 {diff_bytes} bytes 不同", v1 = st.ranges.len(), diff_bytes = st.diff_bytes)
         };
         drop(st);
         let [a, b] = [0, 1].map(|i| self.panes[i].doc.buf.len());
-        s.push_str(&format!("   左 {}  右 {}", human(a), human(b)));
+        s.push_str(&trf!("   左 {v1}  右 {v2}", v1 = human(a), v2 = human(b)));
         if a != b {
-            s.push_str("（大小不同）");
+            s.push_str(tr("（大小不同）"));
         }
-        s.push_str(&format!("   位移 0x{:X}", self.panes[self.focus].doc.cursor));
+        s.push_str(&trf!("   位移 0x{v1}", v1 = format!("{:X}", self.panes[self.focus].doc.cursor)));
         s
     }
 
     /// Select a difference in both panes and scroll to it
     pub fn nav(&mut self, n: Nav) -> Option<String> {
-        let Some(diff) = &self.diff else { return Some("請先開啟左右兩個檔案".into()) };
+        let Some(diff) = &self.diff else { return Some(tr("請先開啟左右兩個檔案").into()) };
         let st = diff.state();
         let count = st.ranges.len();
         if count == 0 {
-            return Some(if st.done { "檔案內容完全相同" } else { "比對中，尚未找到差異" }.into());
+            return Some(if st.done { tr("檔案內容完全相同") } else { tr("比對中，尚未找到差異") }.into());
         }
         let d = &self.panes[self.focus].doc;
         let pos = d.selection().map_or(d.cursor, |(s, _)| s);
@@ -179,20 +181,20 @@ impl BinCompare {
             Nav::Next => {
                 let i = st.ranges.partition_point(|r| r.start <= pos);
                 if i >= count {
-                    return Some("已經是最後一個差異".into());
+                    return Some(tr("已經是最後一個差異").into());
                 }
                 i
             }
             Nav::Prev => {
                 let i = st.ranges.partition_point(|r| r.start < pos);
                 if i == 0 {
-                    return Some("已經是第一個差異".into());
+                    return Some(tr("已經是第一個差異").into());
                 }
                 i - 1
             }
         };
         let r = st.ranges[i].clone();
-        let more = if st.done { "" } else { "（比對中）" };
+        let more = if st.done { "" } else { tr("（比對中）") };
         drop(st);
         for p in &mut self.panes {
             let len = p.doc.buf.len();
@@ -200,7 +202,7 @@ impl BinCompare {
             p.doc.cursor = r.end.min(len);
             p.view.follow = 2;
         }
-        Some(format!("差異 {} / {count}{more}", i + 1))
+        Some(trf!("差異 {v1} / {count}{more}", v1 = i + 1, count = count, more = more))
     }
 
     /// Draw the view; returns a status message if any
@@ -240,11 +242,11 @@ impl BinCompare {
                 })
                 .inner;
             if !me.opened {
-                let side = ["左邊", "右邊"][s];
+                let side = [tr("左邊"), tr("右邊")][s];
                 ui.painter().text(
                     body.center(),
                     Align2::CENTER_CENTER,
-                    format!("把檔案拖放到這一欄\n或用「檔案 → 開啟{side}的檔案…」"),
+                    trf!("把檔案拖放到這一欄\n或用「檔案 → 開啟{side}的檔案…」", side = side),
                     FontId::proportional(15.0),
                     ui.visuals().weak_text_color(),
                 );

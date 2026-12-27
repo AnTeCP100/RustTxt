@@ -2,6 +2,8 @@
 //! 16 bytes per row, row = offset / 16, so no line index is needed and any position is reachable right after opening.
 //! Hex column on the left, ASCII column on the right, Tab switches; overwrite by default, Insert toggles insert mode.
 
+use crate::i18n::tr;
+use crate::trf;
 use crate::core::doc::{parse_hex, to_hex, Doc, MAX_CLIPBOARD};
 use crate::gui::widgets::HIGHLIGHT;
 use crate::core::pattern::Pattern;
@@ -77,13 +79,13 @@ impl HexView {
 
     pub fn status(&self, d: &Doc) -> String {
         let val = d.buf.byte_at(d.cursor).map_or("EOF".to_string(), |b| format!("0x{b:02X} ({b})"));
-        format!(
-            "位移 0x{:X} ({})   值 {}   {}   {}",
-            d.cursor,
-            d.cursor,
-            val,
-            if self.insert { "插入" } else { "覆寫" },
-            if self.ascii { "ASCII 欄" } else { "HEX 欄" }
+        trf!(
+            "位移 0x{hex} ({dec})   值 {val}   {mode}   {col}",
+            hex = format!("{:X}", d.cursor),
+            dec = d.cursor,
+            val = val,
+            mode = if self.insert { tr("插入") } else { tr("覆寫") },
+            col = if self.ascii { tr("ASCII 欄") } else { tr("HEX 欄") }
         )
     }
 
@@ -235,7 +237,7 @@ impl HexView {
                                 d.break_undo_group();
                                 *follow = 1;
                             }
-                            Err(e) => *msg = format!("無法貼上：{e}"),
+                            Err(e) => *msg = trf!("無法貼上：{e}", e = e),
                         }
                     }
                     Event::Copy | Event::Cut => match copy_text(d, self.ascii) {
@@ -280,7 +282,8 @@ impl HexView {
 
         // ---- scrollbar ----
         let track_h = sb_rect.height();
-        let thumb_h = (track_h * rows as f32 / total_rows as f32).clamp(24.0, track_h);
+        // max/min, not clamp: clamp panics when the view is shorter than 24 px
+        let thumb_h = (track_h * rows as f32 / total_rows as f32).max(24.0).min(track_h);
         let sb_resp = ui.interact(sb_rect, id.with("hex_scrollbar"), Sense::click_and_drag());
         if sb_resp.is_pointer_button_down_on() {
             if let Some(p) = sb_resp.interact_pointer_pos() {

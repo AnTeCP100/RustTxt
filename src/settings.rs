@@ -6,6 +6,9 @@ use std::path::PathBuf;
 
 pub const FILE_NAME: &str = "bigedit.ini";
 
+/// Upper bound of the editor-mode size limit (MB): the rope keeps the whole text in memory
+pub const MAX_EDITOR_MB: u32 = 2048;
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Settings {
     pub font_size: f32,
@@ -27,6 +30,14 @@ pub struct Settings {
     /// Pane width fractions for two / three panes (empty = equal)
     pub cmp_widths2: Vec<f32>,
     pub cmp_widths3: Vec<f32>,
+    /// Tab bar: 0 top, 1 bottom, 2 left, 3 right
+    pub tab_pos: u8,
+    /// Opening a file adds a tab to the running window instead of starting another
+    pub single_instance: bool,
+    /// UI language code (i18n::Lang::code), or "auto" for the Windows display language
+    pub lang: String,
+    /// Files below this size (MB) open in the editor engine, larger ones in the big-file engine
+    pub editor_max_mb: u32,
     /// Keys this version does not know, written back unchanged
     other: Vec<(String, String)>,
 }
@@ -49,6 +60,10 @@ impl Default for Settings {
             cmp_panes: 2,
             cmp_widths2: Vec::new(),
             cmp_widths3: Vec::new(),
+            tab_pos: 0,
+            single_instance: true,
+            lang: "auto".into(),
+            editor_max_mb: 100,
             other: Vec::new(),
         }
     }
@@ -119,6 +134,18 @@ impl Settings {
                 }
                 "cmp_widths2" => st.cmp_widths2 = parse_widths(v, 2),
                 "cmp_widths3" => st.cmp_widths3 = parse_widths(v, 3),
+                "single_instance" => set_bool(&mut st.single_instance, v),
+                "lang" => st.lang = v.to_string(),
+                "editor_max_mb" => {
+                    if let Some(x) = v.parse::<u32>().ok().filter(|x| (1..=MAX_EDITOR_MB).contains(x)) {
+                        st.editor_max_mb = x;
+                    }
+                }
+                "tab_pos" => {
+                    if let Some(x) = v.parse::<u8>().ok().filter(|x| *x <= 3) {
+                        st.tab_pos = x;
+                    }
+                }
                 _ => st.other.push((k.to_string(), v.to_string())),
             }
         }
@@ -143,6 +170,10 @@ impl Settings {
         kv("cmp_line_numbers", self.cmp_line_numbers.to_string());
         kv("cmp_syntax", self.cmp_syntax.to_string());
         kv("cmp_panes", self.cmp_panes.to_string());
+        kv("tab_pos", self.tab_pos.to_string());
+        kv("single_instance", self.single_instance.to_string());
+        kv("lang", self.lang.clone());
+        kv("editor_max_mb", self.editor_max_mb.to_string());
         for (k, w) in [("cmp_widths2", &self.cmp_widths2), ("cmp_widths3", &self.cmp_widths3)] {
             if !w.is_empty() {
                 kv(k, w.iter().map(|x| format!("{x:.3}")).collect::<Vec<_>>().join(","));
@@ -187,6 +218,10 @@ mod tests {
         s.cmp_whitespace = 2;
         s.cmp_ignore_eol = false;
         s.cmp_panes = 3;
+        s.tab_pos = 2;
+        s.single_instance = false;
+        s.lang = "en-US".into();
+        s.editor_max_mb = 250;
         s.cmp_widths3 = vec![0.25, 0.5, 0.25];
         s.window = Some([10.0, 20.0, 800.0, 600.0]);
         s.other.push(("future_key".into(), "abc".into()));

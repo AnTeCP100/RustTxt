@@ -1,7 +1,10 @@
 //! Find-all panel: resizable panel at the bottom of the window.
 //! Background search (search::Job), results appear while searching, click to jump, continue with next / previous batch.
 
-use crate::core::doc::{parse_hex, to_hex, Doc};
+use crate::i18n::tr;
+use crate::trf;
+use crate::core::doc::{parse_hex, to_hex};
+use crate::core::textdoc::TextDoc;
 use crate::gui::widgets::close_button;
 use crate::core::pattern::Pattern;
 use crate::core::search::{self, Batch, Dir, Hit, Job};
@@ -105,11 +108,11 @@ impl Default for FindAll {
 
 impl FindAll {
     /// Open the panel: query defaults to the selection (or last search), start defaults to the cursor line
-    pub fn open_with(&mut self, d: &Doc, hex_mode: bool) {
+    pub fn open_with<D: TextDoc + ?Sized>(&mut self, d: &D, hex_mode: bool) {
         self.open = true;
         self.focus_query = true;
-        self.hex = d.search_hex;
-        self.match_case = d.match_case;
+        self.hex = d.search_hex();
+        self.match_case = d.match_case();
         let sel = if self.hex {
             d.selected_bytes(300).and_then(Result::ok).map(|b| to_hex(&b))
         } else {
@@ -118,7 +121,7 @@ impl FindAll {
         if let Some(s) = sel {
             self.query = s;
         } else if self.query.is_empty() {
-            self.query = d.last_search.clone();
+            self.query = d.last_search().to_string();
         }
         self.start = cursor_start(d, hex_mode);
     }
@@ -136,19 +139,7 @@ impl FindAll {
         }
     }
 
-    /// Clear results when a new document is opened
-    pub fn reset(&mut self) {
-        self.stop();
-        self.results.clear();
-        self.next_after = None;
-        self.next_before = None;
-        self.selected = None;
-        self.status.clear();
-        self.last = None;
-        self.mixed = false;
-    }
-
-    fn begin(&mut self, d: &Doc, kind: Kind, hex_mode: bool) {
+    fn begin<D: TextDoc + ?Sized>(&mut self, d: &D, kind: Kind, hex_mode: bool) {
         if self.job.is_some() {
             return;
         }
@@ -162,7 +153,7 @@ impl FindAll {
                 match needle {
                     Ok(n) if !n.is_empty() => self.needle = n,
                     Ok(_) => {
-                        self.status = "請輸入搜尋字串".into();
+                        self.status = tr("請輸入搜尋字串").into();
                         return;
                     }
                     Err(e) => {
@@ -212,7 +203,7 @@ impl FindAll {
         self.spawn(d, kind, start, dir, lines);
     }
 
-    fn spawn(&mut self, d: &Doc, kind: Kind, start: u64, dir: Dir, lines: usize) {
+    fn spawn<D: TextDoc + ?Sized>(&mut self, d: &D, kind: Kind, start: u64, dir: Dir, lines: usize) {
         if let Kind::New(_) = kind {
             self.results.clear();
             self.next_after = None;
@@ -222,22 +213,22 @@ impl FindAll {
         }
         self.partial = (0, Vec::new());
         self.status.clear();
-        self.job = Some((Job::spawn(d.buf.snapshot(), self.needle.clone(), start, dir, lines), kind));
+        self.job = Some((d.spawn_search(self.needle.clone(), start, dir, lines), kind));
     }
 
     /// Whether results may be stale: the document was edited after the search
-    fn is_stale(&self, d: &Doc) -> bool {
-        self.job.is_none() && !self.results.is_empty() && (self.mixed || d.buf.version() != self.version)
+    fn is_stale<D: TextDoc + ?Sized>(&self, d: &D) -> bool {
+        self.job.is_none() && !self.results.is_empty() && (self.mixed || d.version() != self.version)
     }
 
     /// Re-run the last search. If the start was a typed line number, recompute its position from current content
-    fn rerun(&mut self, d: &Doc) {
+    fn rerun<D: TextDoc + ?Sized>(&mut self, d: &D) {
         if self.job.is_some() {
             return;
         }
         let Some(q) = self.last.clone() else { return };
         let start = if q.start_text.is_empty() {
-            q.start.min(d.buf.len())
+            q.start.min(d.len())
         } else {
             match parse_start(d, &q.start_text, q.hex_mode) {
                 Ok(s) => s,
@@ -298,15 +289,15 @@ impl FindAll {
             }
         }
         self.version = b.version;
-        let mut s = format!("找到 {} 行", self.results.len());
+        let mut s = trf!("找到 {v1} 行", v1 = self.results.len());
         if cancelled {
-            s.push_str("（已取消）");
+            s.push_str(tr("（已取消）"));
         }
         match (self.next_before.is_some(), self.next_after.is_some()) {
-            (false, false) => s.push_str("，已全部列出"),
-            (true, false) => s.push_str("，前面還有"),
-            (false, true) => s.push_str("，後面還有"),
-            (true, true) => s.push_str("，前後都還有"),
+            (false, false) => s.push_str(tr("，已全部列出")),
+            (true, false) => s.push_str(tr("，前面還有")),
+            (false, true) => s.push_str(tr("，後面還有")),
+            (true, true) => s.push_str(tr("，前後都還有")),
         }
         self.status = s;
     }
@@ -326,64 +317,64 @@ impl FindAll {
         })
     }
 
-    pub fn show(&mut self, ui: &mut egui::Ui, d: &Doc, hex_mode: bool) -> Option<Action> {
+    pub fn show<D: TextDoc + ?Sized>(&mut self, ui: &mut egui::Ui, d: &D, hex_mode: bool) -> Option<Action> {
         self.poll();
         let mut action = None;
         let running = self.job.is_some();
 
         // ---- row 1: search parameters ----
         ui.horizontal(|ui| {
-            ui.label("搜尋全部:");
+            ui.label(tr("搜尋全部:"));
             let r = ui.add(
                 egui::TextEdit::singleline(&mut self.query)
                     .desired_width(220.0)
-                    .hint_text(if self.hex { "例如 FF D8 FF" } else { "關鍵字" }),
+                    .hint_text(if self.hex { tr("例如 FF D8 FF") } else { tr("關鍵字") }),
             );
             if std::mem::take(&mut self.focus_query) {
                 r.request_focus();
             }
             let enter = r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
-            ui.checkbox(&mut self.hex, "十六進位").on_hover_text("以位元組搜尋");
-            ui.add_enabled(!self.hex, egui::Checkbox::new(&mut self.match_case, "大小寫需一致"))
-                .on_hover_text("不勾選時英文字母不分大小寫")
-                .on_disabled_hover_text("十六進位搜尋一律完全相同");
+            ui.checkbox(&mut self.hex, tr("十六進位")).on_hover_text(tr("以位元組搜尋"));
+            ui.add_enabled(!self.hex, egui::Checkbox::new(&mut self.match_case, tr("大小寫需一致")))
+                .on_hover_text(tr("不勾選時英文字母不分大小寫"))
+                .on_disabled_hover_text(tr("十六進位搜尋一律完全相同"));
             ui.separator();
-            ui.label("起點:");
+            ui.label(tr("起點:"));
             ui.add(
                 egui::TextEdit::singleline(&mut self.start)
                     .desired_width(90.0)
-                    .hint_text(if hex_mode { "游標位移" } else { "游標所在行" }),
+                    .hint_text(if hex_mode { tr("游標位移") } else { tr("游標所在行") }),
             )
             .on_hover_text(if hex_mode {
-                "位移：十進位或 0x 開頭的十六進位；留空 = 游標位置"
+                tr("位移：十進位或 0x 開頭的十六進位；留空 = 游標位置")
             } else {
-                "行號（1 起算）；留空 = 游標所在行"
+                tr("行號（1 起算）；留空 = 游標所在行")
             });
             if ui
-                .button("目前位置")
-                .on_hover_text(if hex_mode { "把起點設為游標所在位移" } else { "把起點設為游標所在行" })
+                .button(tr("目前位置"))
+                .on_hover_text(if hex_mode { tr("把起點設為游標所在位移") } else { tr("把起點設為游標所在行") })
                 .clicked()
             {
                 self.start = cursor_start(d, hex_mode);
             }
-            ui.radio_value(&mut self.dir, Dir::After, "之後");
-            ui.radio_value(&mut self.dir, Dir::Before, "之前");
-            ui.radio_value(&mut self.dir, Dir::Around, "前後各半");
+            ui.radio_value(&mut self.dir, Dir::After, tr("之後"));
+            ui.radio_value(&mut self.dir, Dir::Before, tr("之前"));
+            ui.radio_value(&mut self.dir, Dir::Around, tr("前後各半"));
             ui.separator();
-            ui.label("行數:");
+            ui.label(tr("行數:"));
             ui.add(egui::DragValue::new(&mut self.lines).range(search::MIN_LINES..=search::MAX_LINES).speed(5));
             ui.separator();
             if running {
-                if ui.button("取消").clicked() {
+                if ui.button(tr("取消")).clicked() {
                     if let Some((j, _)) = &self.job {
                         j.cancel();
                     }
                 }
-            } else if ui.button("搜尋").clicked() || enter {
+            } else if ui.button(tr("搜尋")).clicked() || enter {
                 self.begin(d, Kind::New(self.dir), hex_mode);
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if close_button(ui).on_hover_text("關閉搜尋全部").clicked() {
+                if close_button(ui).on_hover_text(tr("關閉搜尋全部")).clicked() {
                     self.open = false;
                     self.stop();
                 }
@@ -394,13 +385,13 @@ impl FindAll {
         ui.horizontal(|ui| {
             let can = !running;
             if ui
-                .add_enabled(can && self.next_before.is_some(), egui::Button::new(format!("▲ 往前找 {} 行", self.lines)))
+                .add_enabled(can && self.next_before.is_some(), egui::Button::new(trf!("▲ 往前找 {lines} 行", lines = self.lines)))
                 .clicked()
             {
                 self.begin(d, Kind::MoreBefore, hex_mode);
             }
             if ui
-                .add_enabled(can && self.next_after.is_some(), egui::Button::new(format!("▼ 繼續找 {} 行", self.lines)))
+                .add_enabled(can && self.next_after.is_some(), egui::Button::new(trf!("▼ 繼續找 {lines} 行", lines = self.lines)))
                 .clicked()
             {
                 self.begin(d, Kind::MoreAfter, hex_mode);
@@ -410,7 +401,7 @@ impl FindAll {
                 ui.add(
                     egui::ProgressBar::new(j.progress())
                         .desired_width(240.0)
-                        .text(format!("搜尋中… 已找到 {} 行", j.found_count())),
+                        .text(trf!("搜尋中… 已找到 {v1} 行", v1 = j.found_count())),
                 );
             } else {
                 ui.label(&self.status);
@@ -419,8 +410,8 @@ impl FindAll {
         // ---- stale results notice ----
         if self.is_stale(d) {
             ui.horizontal(|ui| {
-                ui.colored_label(ui.visuals().warn_fg_color, "注意：文件在搜尋後已修改，結果的位置可能不正確");
-                if ui.button("重新搜尋").on_hover_text("用上次的搜尋條件重新搜尋").clicked() {
+                ui.colored_label(ui.visuals().warn_fg_color, tr("注意：文件在搜尋後已修改，結果的位置可能不正確"));
+                if ui.button(tr("重新搜尋")).on_hover_text(tr("用上次的搜尋條件重新搜尋")).clicked() {
                     self.rerun(d);
                 }
             });
@@ -432,7 +423,7 @@ impl FindAll {
         let row_h = ui.fonts_mut(|f| f.row_height(&font)) + 4.0;
         let needle = self.needle.clone();
         let result_hex = self.result_hex;
-        let doc_ver = d.buf.version();
+        let doc_ver = d.version();
         let selected = self.selected;
         let visuals = ui.visuals().clone();
         let rows = self.rows().into_owned();
@@ -469,41 +460,40 @@ impl FindAll {
 }
 
 /// Parse the start: line number (1-based) in text mode, offset (decimal or 0x) in binary mode; empty = cursor position
-fn parse_start(d: &Doc, text: &str, hex_mode: bool) -> Result<u64, String> {
+fn parse_start<D: TextDoc + ?Sized>(d: &D, text: &str, hex_mode: bool) -> Result<u64, String> {
     let s = text.trim();
     if s.is_empty() {
-        return Ok(d.cursor);
+        return Ok(d.cursor());
     }
     if hex_mode {
         let v = match s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
             Some(h) => u64::from_str_radix(h, 16),
             None => s.parse(),
         };
-        return v.map(|o| o.min(d.buf.len())).map_err(|_| "起點位移格式錯誤（十進位或 0x 開頭的十六進位）".to_string());
+        return v.map(|o| o.min(d.len())).map_err(|_| tr("起點位移格式錯誤（十進位或 0x 開頭的十六進位）").to_string());
     }
-    let n: u64 = s.parse().map_err(|_| "起點行號格式錯誤".to_string())?;
-    d.buf
-        .offset_of_line(n.saturating_sub(1))
-        .ok_or_else(|| "行索引建立中，請稍候，或把起點留空以使用游標位置".to_string())
+    let n: u64 = s.parse().map_err(|_| tr("起點行號格式錯誤").to_string())?;
+    d.offset_of_line(n.saturating_sub(1))
+        .ok_or_else(|| tr("行索引建立中，請稍候，或把起點留空以使用游標位置").to_string())
 }
 
 /// Cursor position as start text: line number (1-based) in text mode, 0x offset in binary mode.
 /// Empty while the line index is not ready (= search uses the cursor position)
-fn cursor_start(d: &Doc, hex_mode: bool) -> String {
+fn cursor_start<D: TextDoc + ?Sized>(d: &D, hex_mode: bool) -> String {
     if hex_mode {
-        format!("0x{:X}", d.cursor)
+        format!("0x{:X}", d.cursor())
     } else {
-        d.buf.line_of(d.cursor).map_or(String::new(), |l| (l + 1).to_string())
+        d.line_of(d.cursor()).map_or(String::new(), |l| (l + 1).to_string())
     }
 }
 
 /// Left label of a row: line number (1-based) in text mode, match offset in binary mode
-fn label_of(d: &Doc, h: &Hit, result_hex: bool, doc_ver: u64, res_ver: u64) -> String {
+fn label_of<D: TextDoc + ?Sized>(d: &D, h: &Hit, result_hex: bool, doc_ver: u64, res_ver: u64) -> String {
     if result_hex {
         return format!("{:08X}", h.first);
     }
     // Line index was not ready during the search: compute the line number now if the document is unchanged
-    let no = h.line_no.or_else(|| (doc_ver == res_ver).then(|| d.buf.line_of(h.line_start)).flatten());
+    let no = h.line_no.or_else(|| (doc_ver == res_ver).then(|| d.line_of(h.line_start)).flatten());
     no.map_or("?".into(), |n| (n + 1).to_string())
 }
 
@@ -526,12 +516,12 @@ struct Snip {
     cut_back: bool,
 }
 
-fn text_snippet(d: &Doc, h: &Hit, needle_len: usize) -> Snip {
+fn text_snippet<D: TextDoc + ?Sized>(d: &D, h: &Hit, needle_len: usize) -> Snip {
     let (ls, le) = (h.line_start, h.line_end);
     let first = h.first.clamp(ls, le);
     // Before: read back at most CTX_CHARS chars (UTF-8 chars are at most 4 bytes)
     let pre_start = ls.max(first.saturating_sub(CTX_CHARS as u64 * 4));
-    let pre = d.buf.read(pre_start, first);
+    let pre = d.read(pre_start, first);
     let (mut i, mut chars) = (pre.len(), 0);
     while i > 0 && chars < CTX_CHARS {
         i -= 1;
@@ -549,7 +539,7 @@ fn text_snippet(d: &Doc, h: &Hit, needle_len: usize) -> Snip {
     let cut_front = pre_start + (i as u64) > ls;
     // After: read up to SNIPPET bytes past the match (may be truncated again when the view is narrow)
     let post_end = le.min(first + SNIPPET.max(needle_len as u64 + 100));
-    let mut post = d.buf.read(first, post_end);
+    let mut post = d.read(first, post_end);
     let cut_back = post_end < le;
     if cut_back {
         // drop an incomplete trailing UTF-8 char
@@ -573,7 +563,7 @@ fn text_snippet(d: &Doc, h: &Hit, needle_len: usize) -> Snip {
 }
 
 /// Text of a result row: label + match count + content (matches highlighted)
-fn row_job(d: &Doc, h: &Hit, needle: &Pattern, label: &str, result_hex: bool, font: &FontId, v: &egui::Visuals) -> LayoutJob {
+fn row_job<D: TextDoc + ?Sized>(d: &D, h: &Hit, needle: &Pattern, label: &str, result_hex: bool, font: &FontId, v: &egui::Visuals) -> LayoutJob {
     let normal = TextFormat { font_id: font.clone(), color: v.text_color(), ..Default::default() };
     let weak = TextFormat { font_id: font.clone(), color: v.weak_text_color(), ..Default::default() };
     let hl = TextFormat {
@@ -616,13 +606,13 @@ fn row_job(d: &Doc, h: &Hit, needle: &Pattern, label: &str, result_hex: bool, fo
 }
 
 /// Binary-mode row: hex around the match + matching ASCII
-fn hex_row(job: &mut LayoutJob, d: &Doc, h: &Hit, needle: &Pattern, normal: &TextFormat, weak: &TextFormat, hl: &TextFormat) {
+fn hex_row<D: TextDoc + ?Sized>(job: &mut LayoutJob, d: &D, h: &Hit, needle: &Pattern, normal: &TextFormat, weak: &TextFormat, hl: &TextFormat) {
     let n = needle.len() as u64;
     let shown = n.min(HEX_NEEDLE_MAX as u64);
     let a = h.first.saturating_sub(HEX_BEFORE);
-    let before = d.buf.read(a, h.first);
-    let mid = d.buf.read(h.first, h.first + shown);
-    let after = if shown < n { Vec::new() } else { d.buf.read(h.first + n, h.first + n + HEX_AFTER) };
+    let before = d.read(a, h.first);
+    let mid = d.read(h.first, h.first + shown);
+    let after = if shown < n { Vec::new() } else { d.read(h.first + n, h.first + n + HEX_AFTER) };
     let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02X} ")).collect::<String>();
     let ascii = |b: &[u8]| b.iter().map(|&x| if (0x20..0x7F).contains(&x) { x as char } else { '.' }).collect::<String>();
     if a > 0 {
@@ -644,6 +634,7 @@ fn hex_row(job: &mut LayoutJob, d: &Doc, h: &Hit, needle: &Pattern, normal: &Tex
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::doc::Doc;
     use crate::core::search::{search, Ctl};
 
     fn doc_with(name: &str, data: &[u8]) -> Doc {
@@ -696,7 +687,7 @@ mod tests {
         d.buf.insert(0, b"x");
         f.begin(&d, Kind::MoreAfter, false);
         finish(&mut f);
-        assert_eq!(f.version, d.buf.version());
+        assert_eq!(f.version, d.version());
         assert!(f.is_stale(&d), "mixed-version results must be stale");
         f.rerun(&d);
         finish(&mut f);

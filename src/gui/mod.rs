@@ -17,13 +17,19 @@ mod hex;
 mod icons;
 mod menu;
 mod syntax;
+mod tabs;
 mod text_view;
 mod toolbar;
 pub(crate) mod widgets;
 
+use crate::i18n::tr;
+use crate::trf;
 use crate::core::doc::{char_width, decode, human, to_hex, Doc, MAX_LINE_READ};
 use findall::FindAll;
 use hex::HexView;
+use tabs::{Body, CloseList, Loading, Tab, TabPos};
+use crate::core::rope_doc::{EdDoc, Loaded};
+use crate::core::textdoc::TextDoc;
 use compare_view::Compare;
 use text_view::{search_needle, TextView};
 use widgets::search_frame;
@@ -33,7 +39,7 @@ use crate::compare::diff::Whitespace;
 use crate::settings::Settings;
 use eframe::egui::{
     self, pos2, vec2, Align2, Color32, Event, EventFilter, FontData, FontDefinitions, FontFamily, FontId,
-    IMEPurpose, ImeEvent, Key, Modifiers, Pos2, Rect, Sense, Stroke, ViewportCommand,
+    IMEPurpose, ImeEvent, Key, Modifiers, Pos2, Rect, Sense, Stroke, Vec2, ViewportCommand,
 };
 use std::io;
 use std::path::PathBuf;
@@ -50,13 +56,25 @@ enum PromptKind {
 
 /// Action waiting for the user to confirm discarding unsaved changes
 enum Pending {
-    Open(PathBuf),
-    Quit,
+    /// Close the tab with this id
+    CloseTab(u64),
 }
 
 pub struct App {
-    doc: Option<Doc>,
-    view: TextView,
+    /// Open documents; `active` indexes the shown one (meaningless while empty)
+    tabs: Vec<Tab>,
+    active: usize,
+    /// Last tab id handed out
+    next_id: u64,
+    /// Counter for "新文件 n" names
+    next_untitled: u32,
+    tab_pos: TabPos,
+    /// Unsaved-tabs checklist while open
+    close_list: Option<CloseList>,
+    /// Quit once all running saves finish
+    quit_after_save: bool,
+    /// Single instance: paths sent by later "Open with BigEdit" processes
+    ipc: Option<crate::ipc::Server>,
     /// Active compare session (replaces the editor while open)
     compare: Option<Compare>,
     /// Active binary compare (replaces the editor while open; never together with `compare`)
@@ -74,32 +92,21 @@ pub struct App {
     /// Search direction: true = up
     search_up: bool,
     focus_prompt: bool,
+    /// Select the prompt text on the next frame (prompt just opened)
+    select_prompt: bool,
     pending: Option<Pending>,
     allow_close: bool,
     /// Close the window on the next frame (merge mode: finish / Esc)
     quit: bool,
     title: String,
-    /// Binary (hex) mode
-    hex_mode: bool,
-    hex: HexView,
     about_open: bool,
-    /// Settings dialog: Some(context-menu checkbox state) while open
-    settings_dlg: Option<bool>,
+    /// Settings dialog while open: context menu, single instance, language, editor size limit (MB)
+    settings_dlg: Option<(bool, bool, String, u32)>,
     icon_tex: Option<egui::TextureHandle>,
-    /// Find-all panel (including the running background search)
-    find_all: FindAll,
     /// Highlight the search string in the editor
     highlight: bool,
-    /// Running background save
-    saving: Option<SaveJob>,
-    /// Action to run after a successful save (open / close requested during save, or "save" chosen in the confirm dialog)
-    after_save: Option<Pending>,
-    /// Find-all was stopped when the save started
-    save_stopped_search: bool,
     /// Keep the original as "name.bak" when saving. Off by default, not remembered (off on every start)
     keep_bak: bool,
-    /// keep_bak at the start of the running save
-    save_keep_bak: bool,
     show_toolbar: bool,
     /// Current settings (fields above are synced into it each frame)
     cfg: Settings,
@@ -148,10 +155,16 @@ fn load_cjk_font() -> Option<Vec<u8>> {
 }
 
 impl App {
-    fn new(start: Start, cfg: Settings) -> Self {
+    fn new(start: Start, cfg: Settings, ipc: Option<crate::ipc::Server>) -> Self {
         let mut app = App {
-            doc: None,
-            view: TextView::focused(),
+            tabs: Vec::new(),
+            active: 0,
+            next_id: 0,
+            next_untitled: 0,
+            tab_pos: TabPos::from_u8(cfg.tab_pos),
+            close_list: None,
+            quit_after_save: false,
+            ipc,
             compare: None,
             bin: None,
             cmp_opts: crate::compare::diff::Options {
@@ -164,27 +177,21 @@ impl App {
             cmp_syntax: cfg.cmp_syntax,
             zoom_acc: 0.0,
             font_size: cfg.font_size,
-            msg: "拖放檔案到視窗，或按 Ctrl+O 開啟".into(),
+            msg: tr("拖放檔案到視窗，或按 Ctrl+O 開啟").into(),
             prompt: None,
             prompt_text: String::new(),
             search_up: false,
             focus_prompt: false,
+            select_prompt: false,
             pending: None,
             allow_close: false,
             quit: false,
             title: String::new(),
-            hex_mode: false,
-            hex: HexView::default(),
             about_open: false,
             settings_dlg: None,
             icon_tex: None,
-            find_all: FindAll::default(),
             highlight: cfg.highlight,
-            saving: None,
-            after_save: None,
-            save_stopped_search: false,
             keep_bak: false,
-            save_keep_bak: false,
             show_toolbar: cfg.toolbar,
             cfg_saved: cfg.clone(),
             cfg,
@@ -215,83 +222,224 @@ impl App {
 
     // ---------- file ----------
 
-    fn is_dirty(&self) -> bool {
-        self.doc.as_ref().is_some_and(|d| d.buf.is_dirty())
-    }
-
-    /// Stop the running find-all (releases its snapshot and mmap); returns true if one was stopped
-    fn stop_find_job(&mut self) -> bool {
-        self.find_all.stop()
-    }
-
     fn open_find_all(&mut self) {
-        if let Some(d) = &self.doc {
-            self.find_all.open_with(d, self.hex_mode);
+        let Some(t) = self.cur_mut() else { return };
+        match &t.body {
+            Body::Big(d) => t.find_all.open_with(d, t.hex_mode),
+            Body::Edit(d) => t.find_all.open_with(d, false),
+            Body::Loading(_) => {}
         }
     }
 
+    /// Open a file in a new tab, or switch to the tab that already shows it.
+    /// Engine: big-file for binary files and files at or above the editor limit, editor otherwise
     fn open_path(&mut self, p: PathBuf) {
-        self.find_all.reset();
+        self.open_path_with(p, false);
+    }
+
+    /// orce_big: big-file engine regardless of size (Shift+drop)
+    fn open_path_with(&mut self, p: PathBuf, force_big: bool) {
+        let key = std::fs::canonicalize(&p).unwrap_or_else(|_| p.clone());
+        let open = self.tabs.iter().position(|t| !t.untitled && std::fs::canonicalize(t.path()).unwrap_or_else(|_| t.path().to_path_buf()) == key);
+        if let Some(i) = open {
+            self.activate(i);
+            return;
+        }
+        let size = match std::fs::metadata(&p) {
+            Ok(m) => m.len(),
+            Err(e) => {
+                self.msg = trf!("無法開啟 {v1}: {e}", v1 = p.display(), e = e);
+                return;
+            }
+        };
+        let big = force_big || size >= u64::from(self.cfg.editor_max_mb) << 20 || crate::compare::file::is_binary(&p);
+        if big {
+            self.open_big(p, None);
+        } else {
+            let body = Body::Loading(start_loading(p, 0));
+            self.add_tab(body, false);
+        }
+    }
+
+    /// Open with the big-file engine in a new tab, or into tab `into`
+    fn open_big(&mut self, p: PathBuf, into: Option<usize>) {
         let t = Instant::now();
         match Doc::open(&p) {
             Ok(mut d) => {
                 let binary = d.looks_binary();
                 d.match_case = self.cfg.match_case;
-                self.doc = Some(d);
-                self.view.reset();
-                self.msg = format!("開檔 {:.1} ms", t.elapsed().as_secs_f64() * 1000.0);
-                self.hex_mode = !binary;
-                self.toggle_hex();
-                if binary {
-                    self.msg.push_str("  偵測到二進位檔，已切換為二進位模式（Ctrl+B 切換）");
+                match into {
+                    Some(i) => self.tabs[i].body = Body::Big(d),
+                    None => {
+                        self.add_tab(Body::Big(d), false);
+                    }
+                }
+                self.msg = trf!("開檔 {v1} ms", v1 = format!("{:.1}", t.elapsed().as_secs_f64() * 1000.0));
+                if binary && !self.hex_mode() {
+                    self.toggle_hex();
+                    self.msg.push_str(tr("  偵測到二進位檔，已切換為二進位模式（Ctrl+B 切換）"));
                 }
             }
-            Err(e) => self.msg = format!("無法開啟 {}: {e}", p.display()),
+            Err(e) => self.msg = trf!("無法開啟 {v1}: {e}", v1 = p.display(), e = e),
         }
     }
 
-    /// Toggle text / binary mode
-    fn toggle_hex(&mut self) {
-        self.hex_mode = !self.hex_mode;
-        self.view.preedit.clear();
-        self.view.focus = true;
-        self.view.follow = 2;
-        if let Some(d) = self.doc.as_mut() {
-            d.raw = self.hex_mode;
-            d.search_hex = self.hex_mode;
-            d.break_undo_group();
-            if self.hex_mode {
-                self.hex.reset(d);
+    /// Move finished background loads into editor documents
+    fn poll_loading(&mut self, ctx: &egui::Context) {
+        let mut i = 0;
+        while i < self.tabs.len() {
+            let Body::Loading(l) = &self.tabs[i].body else {
+                i += 1;
+                continue;
+            };
+            let r = match l.rx.try_recv() {
+                Ok(r) => r,
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    ctx.request_repaint_after(Duration::from_millis(50));
+                    i += 1;
+                    continue;
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => Err(io::Error::other("loader stopped")),
+            };
+            let (path, started, cursor) = (l.path.clone(), l.started, l.cursor);
+            match r {
+                Ok(loaded) => {
+                    let mut d = EdDoc::new(&path, loaded);
+                    d.match_case = self.cfg.match_case;
+                    if cursor > 0 && d.enc.encoding == encoding_rs::UTF_8 {
+                        let bom = if d.enc.bom { 3 } else { 0 };
+                        d.place_cursor(cursor.saturating_sub(bom));
+                    }
+                    let t = &mut self.tabs[i];
+                    t.view = TextView::focused();
+                    t.view.follow = 2;
+                    if i == self.active {
+                        self.msg = trf!("開檔 {v1} ms", v1 = format!("{:.1}", started.elapsed().as_secs_f64() * 1000.0));
+                        if d.had_errors {
+                            self.msg.push_str(tr("（有無法解碼的位元組，已換成 �）"));
+                        }
+                    }
+                    self.tabs[i].body = Body::Edit(d);
+                    i += 1;
+                }
+                Err(e) => {
+                    self.msg = trf!("無法開啟 {v1}: {e}", v1 = path.display(), e = e);
+                    self.remove_tab(i);
+                }
             }
         }
     }
 
-    fn request_open(&mut self, p: PathBuf) {
-        if self.saving.is_some() {
-            self.msg = format!("儲存完成後開啟「{}」", p.display());
-            self.after_save = Some(Pending::Open(p));
-        } else if self.is_dirty() {
-            self.pending = Some(Pending::Open(p));
+    /// Reopen tab i with the other engine. Unsaved changes: ask save / don't save / cancel
+    pub(super) fn switch_engine(&mut self, i: usize, to_big: bool, then_hex: bool) {
+        let Some(t) = self.tabs.get(i) else { return };
+        if t.untitled {
+            self.msg = tr("新文件請先存檔，才能切換模式").into();
+            return;
+        }
+        if matches!(t.body, Body::Loading(_)) || t.saving.is_some() {
+            return;
+        }
+        if t.is_dirty() {
+            let r = rfd::MessageDialog::new()
+                .set_level(rfd::MessageLevel::Warning)
+                .set_title("BigEdit")
+                .set_description(trf!("「{name}」有未儲存的修改，要先儲存嗎？", name = t.name()))
+                .set_buttons(rfd::MessageButtons::YesNoCancel)
+                .show();
+            match r {
+                rfd::MessageDialogResult::Yes => {
+                    self.activate(i);
+                    self.save(false);
+                    let t = &mut self.tabs[i];
+                    if t.saving.is_some() {
+                        // Big-file save runs in the background: switch when it succeeds
+                        t.switch_after_save = Some(then_hex);
+                        return;
+                    }
+                    if t.is_dirty() {
+                        return;
+                    }
+                }
+                rfd::MessageDialogResult::No => {}
+                _ => return,
+            }
+        }
+        self.reopen(i, to_big, then_hex);
+    }
+
+    /// Replace tab i's document with the file on disk opened by the other engine
+    pub(super) fn reopen(&mut self, i: usize, to_big: bool, then_hex: bool) {
+        let t = &mut self.tabs[i];
+        let path = t.path().to_path_buf();
+        let cursor = t.text().map_or(0, |d| d.cursor());
+        t.find_all.stop();
+        t.find_all = FindAll::default();
+        t.hex_mode = false;
+        t.hex = HexView::default();
+        t.view = TextView::focused();
+        self.activate(i);
+        if to_big {
+            // Same bytes on disk: keep the position when the editor text was UTF-8
+            let keep = match &self.tabs[i].body {
+                Body::Edit(d) if d.enc.encoding == encoding_rs::UTF_8 => Some(cursor + if d.enc.bom { 3 } else { 0 }),
+                _ => None,
+            };
+            self.open_big(path, Some(i));
+            if let (Some(off), Some(d)) = (keep, self.tabs[i].big_mut()) {
+                d.set_cursor(off, false);
+                self.tabs[i].view.follow = 2;
+            }
+            if then_hex && !self.hex_mode() {
+                self.toggle_hex();
+            }
         } else {
-            self.open_path(p);
+            self.tabs[i].body = Body::Loading(start_loading(path, cursor));
+        }
+    }
+
+    /// Toggle text / binary mode of the active tab. An editor tab switches to the big-file engine first
+    fn toggle_hex(&mut self) {
+        let Some(t) = self.cur_mut() else { return };
+        if t.is_editor() {
+            let i = self.active;
+            self.switch_engine(i, true, true);
+            return;
+        }
+        t.hex_mode = !t.hex_mode;
+        t.view.preedit.clear();
+        t.view.focus = true;
+        t.view.follow = 2;
+        let Body::Big(d) = &mut t.body else { return };
+        d.raw = t.hex_mode;
+        d.search_hex = t.hex_mode;
+        d.break_undo_group();
+        if t.hex_mode {
+            t.hex.reset(d);
         }
     }
 
     fn open_dialog(&mut self) {
-        if let Some(p) = rfd::FileDialog::new().pick_file() {
-            self.request_open(p);
+        if let Some(files) = rfd::FileDialog::new().pick_files() {
+            for p in files {
+                self.open_path(p);
+            }
         }
     }
 
     fn save(&mut self, save_as: bool) {
-        if self.saving.is_some() {
-            self.msg = "正在儲存中，請稍候".into();
+        // Field borrow (not cur()) so self.msg stays assignable below
+        let Some(t) = self.tabs.get(self.active) else { return };
+        if t.saving.is_some() {
+            self.msg = tr("正在儲存中，請稍候").into();
             return;
         }
-        let Some(d) = self.doc.as_ref() else { return };
-        let target = if save_as {
-            let mut dlg = rfd::FileDialog::new().set_file_name(&d.name);
-            if let Some(dir) = d.path.parent() {
+        let Some(size) = t.text().map(|d| d.len()) else { return };
+        let (name, path) = (t.name().to_string(), t.path().to_path_buf());
+        // Untitled documents have no file yet: always ask for a path
+        let target = if save_as || t.untitled {
+            let mut dlg = rfd::FileDialog::new().set_file_name(if t.untitled { format!("{name}.txt") } else { name.clone() });
+            if let Some(dir) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
                 dlg = dlg.set_directory(dir);
             }
             match dlg.save_file() {
@@ -301,79 +449,100 @@ impl App {
         } else {
             None
         };
-        let dest = target.clone().unwrap_or_else(|| d.path.clone());
+        let dest = target.clone().unwrap_or_else(|| path.clone());
         // Read-only file: ask whether to clear read-only and save
         if crate::core::fsutil::is_readonly(&dest) {
             let name = dest.file_name().map_or_else(|| dest.display().to_string(), |n| n.to_string_lossy().into_owned());
             let go = rfd::MessageDialog::new()
                 .set_level(rfd::MessageLevel::Warning)
                 .set_title("BigEdit")
-                .set_description(format!("「{name}」是唯讀檔案。\n\n要解除唯讀並儲存嗎？"))
+                .set_description(trf!("「{name}」是唯讀檔案。\n\n要解除唯讀並儲存嗎？", name = name))
                 .set_buttons(rfd::MessageButtons::YesNo)
                 .show();
             if go != rfd::MessageDialogResult::Yes {
-                self.msg = "已取消儲存（檔案是唯讀）".into();
+                self.msg = tr("已取消儲存（檔案是唯讀）").into();
                 return;
             }
             if let Err(e) = crate::core::fsutil::clear_readonly(&dest) {
-                self.msg = format!("無法解除唯讀：{e}");
+                self.msg = trf!("無法解除唯讀：{e}", e = e);
                 return;
             }
         }
         // Stop early when disk space is insufficient instead of failing after a long write
-        if let Err(s) = crate::core::fsutil::check_space(&dest, &crate::core::buffer::tmp_path(&dest), d.buf.len()) {
-            let where_ = dest.parent().map_or_else(String::new, |p| format!("「{}」", p.display()));
-            let base = format!("磁碟空間不足：{where_}需要 {}，目前可用 {}。", human(s.need), human(s.avail));
+        if let Err(s) = crate::core::fsutil::check_space(&dest, &crate::core::buffer::tmp_path(&dest), size) {
+            let where_ = dest.parent().map_or_else(String::new, |p| trf!("「{v1}」", v1 = p.display()));
+            let base = trf!("磁碟空間不足：{where_}需要 {v2}，目前可用 {v3}。", where_ = where_, v2 = human(s.need), v3 = human(s.avail));
             if s.compressed {
                 // NTFS compression uses less space: let the user decide whether to try (failure does not harm the original)
                 let go = rfd::MessageDialog::new()
                     .set_level(rfd::MessageLevel::Warning)
                     .set_title("BigEdit")
-                    .set_description(format!("{base}\n\n此位置啟用了 NTFS 壓縮，實際需要的空間可能較少。\n仍要嘗試儲存嗎？（失敗時原檔不會受影響）"))
+                    .set_description(trf!("{base}\n\n此位置啟用了 NTFS 壓縮，實際需要的空間可能較少。\n仍要嘗試儲存嗎？（失敗時原檔不會受影響）", base = base))
                     .set_buttons(rfd::MessageButtons::YesNo)
                     .show();
                 if go != rfd::MessageDialogResult::Yes {
-                    self.msg = "已取消儲存".into();
+                    self.msg = tr("已取消儲存").into();
                     return;
                 }
             } else {
                 rfd::MessageDialog::new()
                     .set_level(rfd::MessageLevel::Error)
                     .set_title("BigEdit")
-                    .set_description(format!("{base}\n\n請釋放空間，或用「另存新檔」存到其他磁碟。檔案尚未儲存。"))
+                    .set_description(trf!("{base}\n\n請釋放空間，或用「另存新檔」存到其他磁碟。檔案尚未儲存。", base = base))
                     .show();
-                self.msg = format!("儲存失敗：{base}");
+                self.msg = trf!("儲存失敗：{base}", base = base);
                 return;
             }
         }
         // Background search holds the original's mmap and Windows cannot replace a mapped file: stop the search first
-        self.save_stopped_search = self.stop_find_job();
-        let Some(d) = self.doc.as_mut() else { return };
-        self.saving = Some(d.start_save(target.as_deref()));
-        self.save_keep_bak = self.keep_bak;
-        self.msg = "儲存中，期間無法編輯…".into();
+        let keep_bak = self.keep_bak;
+        let Some(t) = self.tabs.get_mut(self.active) else { return };
+        match &mut t.body {
+            Body::Big(d) => {
+                t.save_stopped_search = t.find_all.stop();
+                t.saving = Some(d.start_save(target.as_deref()));
+                t.save_keep_bak = keep_bak;
+                self.msg = tr("儲存中，期間無法編輯…").into();
+            }
+            Body::Edit(d) => {
+                // Editor files are below the editor limit: save on this thread
+                if let Some(m) = save_editor(d, &dest, keep_bak) {
+                    self.msg = m;
+                    if !d.is_dirty() {
+                        t.untitled = false;
+                    }
+                }
+            }
+            Body::Loading(_) => {}
+        }
     }
 
     fn open_prompt(&mut self, kind: PromptKind) {
         if kind == PromptKind::Find {
             if let Some((d, _)) = self.target() {
                 // Use the selection as search string if any (hex search converts it to "4A 6F" form)
-                let sel = if d.search_hex {
+                let sel = if d.search_hex() {
                     d.selected_bytes(300).and_then(Result::ok).map(|b| to_hex(&b))
                 } else {
                     d.selected_text().and_then(Result::ok).filter(|s| !s.contains('\n') && s.len() < 1000)
                 };
-                self.prompt_text = sel.unwrap_or_else(|| d.last_search.clone());
+                self.prompt_text = sel.unwrap_or_else(|| d.last_search().to_string());
             }
         } else {
             self.prompt_text.clear();
         }
         self.prompt = Some(kind);
         self.focus_prompt = true;
+        self.select_prompt = true;
+    }
+
+    /// Active tab is in binary mode
+    fn hex_mode(&self) -> bool {
+        self.cur().is_some_and(|t| t.hex_mode)
     }
 
     fn run_prompt(&mut self) {
-        let hex = (self.hex_mode && self.compare.is_none()) || self.bin.is_some();
+        let hex = (self.hex_mode() && self.compare.is_none()) || self.bin.is_some();
         let Some(kind) = self.prompt else { return };
         let prompt_text = self.prompt_text.clone();
         let search_up = self.search_up;
@@ -381,11 +550,11 @@ impl App {
         let mut close = false;
         let msg = match kind {
             PromptKind::Find => {
-                let fresh = d.last_search != prompt_text;
-                d.last_search = prompt_text;
+                let fresh = d.last_search() != prompt_text;
+                d.set_last_search(prompt_text);
                 let r = if search_up { d.find_prev() } else { d.find_next(fresh) };
                 view.follow = 2;
-                Some(r.map_or_else(|e| e, |m| format!("{m}  F3 下一個 / Shift+F3 上一個")))
+                Some(r.map_or_else(|e| e, |m| trf!("{m}  F3 下一個 / Shift+F3 上一個", m = m)))
             }
             PromptKind::Goto => {
                 let r = if hex { d.goto_offset(&prompt_text) } else { d.goto(&prompt_text) };
@@ -411,14 +580,22 @@ impl App {
     }
 
     /// Document and view that editing commands apply to: the focused compare pane, or the main document
-    fn target(&mut self) -> Option<(&mut Doc, &mut TextView)> {
+    fn target(&mut self) -> Option<(&mut dyn TextDoc, &mut TextView)> {
         if let Some(c) = self.compare.as_mut() {
-            return Some(c.focused());
+            let (d, v) = c.focused();
+            return Some((d, v));
         }
         if let Some(b) = self.bin.as_mut() {
-            return Some(b.focused());
+            let (d, v) = b.focused();
+            return Some((d, v));
         }
-        Some((self.doc.as_mut()?, &mut self.view))
+        let t = self.tabs.get_mut(self.active)?;
+        let d: &mut dyn TextDoc = match &mut t.body {
+            Body::Big(d) => d,
+            Body::Edit(d) => d,
+            Body::Loading(_) => return None,
+        };
+        Some((d, &mut t.view))
     }
 
     /// F3 / Shift+F3 / menu: find the next match in the given direction
@@ -428,7 +605,7 @@ impl App {
         let Some((d, view)) = self.target() else { return };
         // If the prompt bar is open and edited, its text wins
         if let Some(t) = prompt {
-            d.last_search = t;
+            d.set_last_search(t);
         }
         let r = if up { d.find_prev() } else { d.find_next(false) };
         view.follow = 2;
@@ -440,15 +617,18 @@ impl App {
         let ok = if redo { d.redo() } else { d.undo() };
         view.follow = 1;
         if !ok {
-            self.msg = if redo { "沒有可重做的動作" } else { "沒有可復原的動作" }.into();
+            self.msg = if redo { tr("沒有可重做的動作") } else { tr("沒有可復原的動作") }.into();
         }
     }
 
     fn copy(&mut self, ctx: &egui::Context, cut: bool) {
-        let hex = (self.hex_mode && self.compare.is_none()) || self.bin.is_some();
-        let ascii = self.bin.as_ref().map_or(self.hex.ascii, |b| b.focused_ascii());
+        let hex = (self.hex_mode() && self.compare.is_none()) || self.bin.is_some();
+        let ascii = self.bin.as_ref().map_or_else(|| self.cur().is_some_and(|t| t.hex.ascii), |b| b.focused_ascii());
         let Some((d, view)) = self.target() else { return };
-        let text = if hex { hex::copy_text(d, ascii) } else { d.selected_text() };
+        let text = match d.as_doc() {
+            Some(doc) if hex => hex::copy_text(doc, ascii),
+            _ => d.selected_text(),
+        };
         match text {
             Some(Ok(s)) => {
                 ctx.copy_text(s);
@@ -471,7 +651,7 @@ impl App {
         }
         if paths.iter().any(|p| crate::compare::file::is_binary(p)) {
             if paths.len() != 2 {
-                error_box(&format!("無法比對：\n二進位檔只能 2 個檔案比對（收到 {} 個）", paths.len()));
+                error_box(&trf!("無法比對：\n二進位檔只能 2 個檔案比對（收到 {v1} 個）", v1 = paths.len()));
                 return;
             }
             self.open_bin(&paths.iter().cloned().map(Some).collect::<Vec<_>>(), &[]);
@@ -491,7 +671,7 @@ impl App {
                 rfd::MessageDialog::new()
                     .set_level(rfd::MessageLevel::Error)
                     .set_title("BigEdit")
-                    .set_description(format!("無法比對：\n{e}"))
+                    .set_description(trf!("無法比對：\n{e}", e = e))
                     .show();
             }
         }
@@ -507,7 +687,7 @@ impl App {
                 self.prompt = None;
                 self.msg.clear();
             }
-            Err(e) => error_box(&format!("無法比對：\n{e}")),
+            Err(e) => error_box(&trf!("無法比對：\n{e}", e = e)),
         }
     }
 
@@ -516,11 +696,11 @@ impl App {
         if let Some(b) = &self.bin {
             let titles = b.titles();
             let Some(paths) = b.paths().into_iter().collect::<Option<Vec<PathBuf>>>() else {
-                self.msg = "左右兩欄都開啟檔案才能改回文字比對".into();
+                self.msg = tr("左右兩欄都開啟檔案才能改回文字比對").into();
                 return;
             };
             if paths.iter().any(|p| crate::compare::file::is_binary(p)) {
-                self.msg = "二進位檔無法以文字比對".into();
+                self.msg = tr("二進位檔無法以文字比對").into();
                 return;
             }
             self.open_compare(&paths);
@@ -531,7 +711,7 @@ impl App {
         }
         let Some(c) = self.compare.as_mut() else { return };
         let Some((paths, titles)) = c.file_pair() else {
-            self.msg = "左右兩欄都開啟檔案（非合併模式）才能切換為二進位比對".into();
+            self.msg = tr("左右兩欄都開啟檔案（非合併模式）才能切換為二進位比對").into();
             return;
         };
         if c.confirm_discard_all() {
@@ -543,7 +723,7 @@ impl App {
     fn bin_from_pane(&mut self, s: usize, path: PathBuf) {
         let Some(c) = self.compare.as_mut() else { return };
         if c.pane_count() != 2 || c.is_merge() {
-            self.msg = "二進位檔只能在兩欄比對中開啟（請先關閉三欄）".into();
+            self.msg = tr("二進位檔只能在兩欄比對中開啟（請先關閉三欄）").into();
             return;
         }
         let other = c.pane_file(1 - s);
@@ -560,7 +740,7 @@ impl App {
     /// Binary compare: choose a file for pane s
     fn bin_open_side(&mut self, s: usize) {
         let Some(b) = &self.bin else { return };
-        let mut dlg = rfd::FileDialog::new().set_title(format!("開啟{}的檔案", ["左邊", "右邊"][s]));
+        let mut dlg = rfd::FileDialog::new().set_title(trf!("開啟{v1}的檔案", v1 = [tr("左邊"), tr("右邊")][s]));
         if let Some(dir) = b.paths().iter().flatten().find_map(|p| p.parent().map(PathBuf::from)) {
             dlg = dlg.set_directory(dir);
         }
@@ -585,7 +765,7 @@ impl App {
                 rfd::MessageDialog::new()
                     .set_level(rfd::MessageLevel::Error)
                     .set_title("BigEdit")
-                    .set_description(format!("無法合併：\n{e}"))
+                    .set_description(trf!("無法合併：\n{e}", e = e))
                     .show();
                 self.quit = true;
             }
@@ -645,7 +825,7 @@ impl App {
             return;
         }
         if self.merging() {
-            self.msg = "合併模式不能更換檔案".into();
+            self.msg = tr("合併模式不能更換檔案").into();
             return;
         }
         self.enter_compare();
@@ -656,13 +836,13 @@ impl App {
 
     fn compare_dialog(&mut self) {
         if self.merging() {
-            self.msg = "合併模式不能開啟其他比對".into();
+            self.msg = tr("合併模式不能開啟其他比對").into();
             return;
         }
-        let Some(files) = rfd::FileDialog::new().set_title("選擇 2 或 3 個要比對的檔案").pick_files() else { return };
+        let Some(files) = rfd::FileDialog::new().set_title(tr("選擇 2 或 3 個要比對的檔案")).pick_files() else { return };
         match files.len() {
             2 | 3 => self.open_compare(&files),
-            n => self.msg = format!("請選擇 2 或 3 個檔案（選了 {n} 個）"),
+            n => self.msg = trf!("請選擇 2 或 3 個檔案（選了 {n} 個）", n = n),
         }
     }
 
@@ -680,7 +860,7 @@ impl App {
         if self.bin.take().is_some() {
             self.prompt = None;
             self.msg.clear();
-            self.view.focus = true;
+            self.focus_editor();
             return;
         }
         // Merge mode belongs to the caller (SVN): closing it ends the program
@@ -694,7 +874,7 @@ impl App {
         self.compare = None;
         self.prompt = None;
         self.msg.clear();
-        self.view.focus = true;
+        self.focus_editor();
     }
 
     fn set_cmp_options(&mut self, o: crate::compare::diff::Options) {
@@ -707,7 +887,7 @@ impl App {
     /// Save the focused compare pane
     fn cmp_save(&mut self, save_as: bool) {
         if self.bin.is_some() {
-            self.msg = "二進位比對目前為唯讀".into();
+            self.msg = tr("二進位比對目前為唯讀").into();
             return;
         }
         let Some(c) = self.compare.as_mut() else { return };
@@ -779,10 +959,11 @@ impl App {
         self.cfg.font_size = self.font_size;
         self.cfg.highlight = self.highlight;
         self.cfg.toolbar = self.show_toolbar;
+        self.cfg.tab_pos = self.tab_pos.to_u8();
         if let Some(c) = &self.compare {
             self.cfg.match_case = c.focused_doc().match_case;
-        } else if let Some(d) = &self.doc {
-            self.cfg.match_case = d.match_case;
+        } else if let Some(d) = self.tabs.get(self.active).and_then(Tab::text) {
+            self.cfg.match_case = d.match_case();
         }
         self.cfg.cmp_whitespace = match self.cmp_opts.whitespace {
             Whitespace::Compare => 0,
@@ -839,7 +1020,36 @@ impl App {
             Ok(()) => self.cfg_saved = self.cfg.clone(),
             Err(e) => {
                 self.cfg_failed = true;
-                self.msg = format!("無法儲存設定檔 {}：{e}（設定不會被記住）", crate::settings::FILE_NAME);
+                self.msg = trf!("無法儲存設定檔 {v1}：{e}（設定不會被記住）", v1 = crate::settings::FILE_NAME, e = e);
+            }
+        }
+    }
+
+    // ---------- single instance ----------
+
+    /// Open files sent by later processes; publish the window handle once for bringing it to front
+    fn poll_ipc(&mut self, frame: &eframe::Frame) {
+        let Some(s) = &self.ipc else { return };
+        #[cfg(windows)]
+        if s.wake.hwnd.load(Ordering::Relaxed) == 0 {
+            use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+            if let Ok(RawWindowHandle::Win32(h)) = frame.window_handle().map(|h| h.as_raw()) {
+                s.wake.hwnd.store(h.hwnd.get(), Ordering::Relaxed);
+            }
+        }
+        #[cfg(not(windows))]
+        let _ = frame;
+        let paths: Vec<PathBuf> = s.rx.try_iter().flatten().collect();
+        if paths.is_empty() {
+            return;
+        }
+        for p in paths {
+            self.open_path(p);
+        }
+        // Tabs are hidden while comparing: say where the file went
+        if self.compare.is_some() || self.bin.is_some() {
+            if let Some(t) = self.cur() {
+                self.msg = trf!("已在分頁開啟「{name}」（關閉比對後可見）", name = t.name());
             }
         }
     }
@@ -925,6 +1135,22 @@ impl App {
         let esc = self.prompt.is_some() && take(Modifiers::NONE, Key::Escape);
         let zoom_in = take(cmd, Key::Plus) | take(cmd, Key::Equals);
         let zoom_out = take(cmd, Key::Minus);
+        // Tabs: Shift variant first, otherwise Ctrl+Tab consumes it
+        let prev_tab = take(cmd | Modifiers::SHIFT, Key::Tab);
+        let next_tab = take(cmd, Key::Tab);
+        let new_tab = take(cmd, Key::N);
+        let close_tab = take(cmd, Key::W);
+        if prev_tab {
+            self.cycle_tab(-1);
+        } else if next_tab {
+            self.cycle_tab(1);
+        }
+        if new_tab {
+            self.new_tab();
+        }
+        if close_tab {
+            self.request_close_tab(self.active);
+        }
         if save_as {
             self.save(true);
         } else if save {
@@ -951,7 +1177,7 @@ impl App {
         }
         if esc {
             self.prompt = None;
-            self.view.focus = true;
+            self.focus_editor();
         }
         if zoom_in {
             self.zoom(1.0);
@@ -963,13 +1189,17 @@ impl App {
 }
 
 impl eframe::App for App {
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
-        if let Some(d) = self.doc.as_mut() {
-            d.buf.refresh_lines();
+        for t in &mut self.tabs {
+            if let Some(d) = t.big_mut() {
+                d.buf.refresh_lines();
+            }
         }
+        self.poll_ipc(frame);
+        self.poll_loading(&ctx);
 
-        // Drag-and-drop: one file opens it, two files compare them
+        // Drag-and-drop: files open as tabs; Ctrl+drop of 2 or 3 files compares them
         let dropped: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).collect());
         // The OS does not send pointer moves during a file drag; read the cursor position directly
         let drop_pos = os_pointer(&ctx).or_else(|| ctx.input(|i| i.pointer.hover_pos()));
@@ -978,7 +1208,7 @@ impl eframe::App for App {
         if let (true, 1, Some(pos)) = (comparing, hovering, drop_pos) {
             let hint = match (&self.compare, &self.bin) {
                 (Some(c), _) => c.side_at(pos).map(|s| (c.pane_rect(s), c.side_name(s))),
-                (_, Some(b)) => b.side_at(pos).map(|s| (b.pane_rect(s), ["左邊", "右邊"][s])),
+                (_, Some(b)) => b.side_at(pos).map(|s| (b.pane_rect(s), [tr("左邊"), tr("右邊")][s])),
                 _ => None,
             };
             if let Some((r, name)) = hint {
@@ -989,7 +1219,7 @@ impl eframe::App for App {
                 painter.text(
                     r.center(),
                     egui::Align2::CENTER_CENTER,
-                    format!("放開以在{name}開啟"),
+                    trf!("放開以在{name}開啟", name = name),
                     egui::FontId::proportional(20.0),
                     ui.visuals().strong_text_color(),
                 );
@@ -998,7 +1228,7 @@ impl eframe::App for App {
         }
         match dropped.as_slice() {
             [] => {}
-            _ if self.merging() => self.msg = "合併模式不能更換檔案".into(),
+            _ if self.merging() => self.msg = tr("合併模式不能更換檔案").into(),
             // Binary compare: replace the file under the pointer, else the focused one
             [p] if self.bin.is_some() => {
                 let b = self.bin.as_ref().unwrap();
@@ -1021,12 +1251,21 @@ impl eframe::App for App {
                     }
                 }
             }
-            [p] => self.request_open(p.clone()),
-            [_, _] | [_, _, _] => self.open_compare(&dropped),
-            _ => self.msg = "比對最多 3 個檔案".into(),
+            // Already comparing: 2 or 3 files replace the comparison, as before
+            [_, _] | [_, _, _] if comparing || os_ctrl(&ctx) => self.open_compare(&dropped),
+            _ if comparing => self.msg = tr("比對最多 3 個檔案").into(),
+            _ if os_ctrl(&ctx) => self.msg = tr("按住 Ctrl 拖放 2 或 3 個檔案才能比對").into(),
+            // Shift+drop: force the big-file engine
+            _ => {
+                let big = os_key(&ctx, VK_SHIFT);
+                for p in dropped.iter().filter(|p| p.is_file()) {
+                    self.open_path_with(p.clone(), big);
+                }
+            }
         }
 
         self.poll_save(&ctx);
+        self.poll_quit(&ctx);
         if let Some(c) = self.compare.as_ref().filter(|c| c.is_merge()) {
             EXIT_CODE.store(i32::from(!c.merge_saved()), Ordering::Relaxed);
         }
@@ -1034,38 +1273,25 @@ impl eframe::App for App {
             ctx.send_viewport_cmd(ViewportCommand::Close);
         }
 
-        // Confirm before closing; while saving, close after the save finishes
+        // Confirm before closing: compare panes ask first (native dialogs), then the unsaved-tabs checklist
         if ctx.input(|i| i.viewport().close_requested()) && !self.allow_close {
-            if self.compare.as_ref().is_some_and(|c| c.any_dirty()) {
-                // Compare panes ask with native dialogs; then the main document is checked as usual
-                ctx.send_viewport_cmd(ViewportCommand::CancelClose);
-                if self.compare.as_mut().unwrap().confirm_discard_all() {
-                    if self.is_dirty() || self.saving.is_some() {
-                        self.pending = Some(Pending::Quit);
-                    } else {
-                        self.allow_close = true;
-                        ctx.send_viewport_cmd(ViewportCommand::Close);
-                    }
-                }
-            } else if self.saving.is_some() {
-                ctx.send_viewport_cmd(ViewportCommand::CancelClose);
-                self.after_save = Some(Pending::Quit);
-                self.msg = "儲存完成後關閉…".into();
-            } else if self.is_dirty() {
-                ctx.send_viewport_cmd(ViewportCommand::CancelClose);
-                self.pending = Some(Pending::Quit);
+            ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+            let compare_ok = self.compare.as_mut().is_none_or(|c| !c.any_dirty() || c.confirm_discard_all());
+            if compare_ok && self.close_list.is_none() && self.request_quit() {
+                self.allow_close = true;
+                ctx.send_viewport_cmd(ViewportCommand::Close);
             }
         }
 
-        if self.pending.is_none() && !self.about_open && self.settings_dlg.is_none() {
+        if self.pending.is_none() && self.close_list.is_none() && !self.about_open && self.settings_dlg.is_none() {
             self.shortcuts(&ctx);
             self.wheel_zoom(&ctx);
         }
 
-        let title = match &self.doc {
+        let title = match self.tabs.get(self.active) {
             _ if self.compare.is_some() => format!("{} - BigEdit", self.compare.as_ref().unwrap().title()),
             _ if self.bin.is_some() => format!("{} - BigEdit", self.bin.as_ref().unwrap().title()),
-            Some(d) => format!("{}{} - BigEdit", if d.buf.is_dirty() { "● " } else { "" }, d.name),
+            Some(t) => format!("{}{} - BigEdit", if t.is_dirty() { "● " } else { "" }, t.name()),
             None => "BigEdit".into(),
         };
         if title != self.title {
@@ -1083,35 +1309,51 @@ impl eframe::App for App {
             egui::Panel::top("prompt").frame(search_frame(ui.style())).show(ui, |ui| self.prompt_bar(ui));
         }
         egui::Panel::bottom("status").show(ui, |ui| self.status_bar(ui));
-        if self.find_all.open && self.compare.is_none() && self.bin.is_none() {
+        let comparing = self.compare.is_some() || self.bin.is_some();
+        // Bottom tab bar sits right above the status bar; top / side bars follow the find-all panel
+        if !comparing && self.tab_pos == TabPos::Bottom {
+            self.tab_bar_panel(ui);
+        }
+        if !comparing && self.cur().is_some_and(|t| t.find_all.open) {
             let mut action = None;
+            let i = self.active;
             egui::Panel::bottom("find_all")
                 .frame(search_frame(ui.style()))
                 .resizable(true)
                 .default_size(240.0)
                 .min_size(120.0)
                 .show(ui, |ui| {
-                    if let Some(d) = &self.doc {
-                        action = self.find_all.show(ui, d, self.hex_mode);
-                    }
+                    let t = &mut self.tabs[i];
+                    action = match &t.body {
+                        Body::Big(d) => t.find_all.show(ui, d, t.hex_mode),
+                        Body::Edit(d) => t.find_all.show(ui, d, false),
+                        Body::Loading(_) => None,
+                    };
                 });
-            match (action, self.doc.as_mut()) {
+            let t = &mut self.tabs[i];
+            let d: Option<&mut dyn TextDoc> = match &mut t.body {
+                Body::Big(d) => Some(d),
+                Body::Edit(d) => Some(d),
+                Body::Loading(_) => None,
+            };
+            match (action, d) {
                 (Some(findall::Action::Jump { at, len }), Some(d)) => {
-                    let l = d.buf.len();
-                    d.anchor = Some(at.min(l));
-                    d.cursor = (at + len).min(l);
-                    d.want_col = None;
+                    let l = d.len();
+                    d.set_sel(Some(at.min(l)), (at + len).min(l));
+                    d.set_want_col(None);
                     d.break_undo_group();
-                    self.view.follow = 2;
-                    self.view.focus = true;
+                    t.view.follow = 2;
+                    t.view.focus = true;
                 }
                 (Some(findall::Action::SetSearch { text, hex, match_case }), Some(d)) => {
-                    d.last_search = text;
-                    d.search_hex = hex;
-                    d.match_case = match_case;
+                    d.set_last_search(text);
+                    *d.search_hex_mut() = hex;
+                    *d.match_case_mut() = match_case;
                 }
                 _ => {}
             }
+        }        if !comparing && self.tab_pos != TabPos::Bottom {
+            self.tab_bar_panel(ui);
         }
         if let Some(c) = self.compare.as_mut() {
             let font_size = self.font_size;
@@ -1134,12 +1376,16 @@ impl eframe::App for App {
                 self.msg = m;
             }
         } else {
-            egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| match self.doc.as_mut() {
-                Some(d) if self.hex_mode => {
+            let hex = self.hex_mode();
+            egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| {
+                if hex {
+                    let t = &mut self.tabs[self.active];
+                    let Body::Big(d) = &mut t.body else { return };
                     let nd = if self.highlight { search_needle(d) } else { None };
-                    self.hex.show(ui, d, self.font_size, &mut self.view.follow, &mut self.view.focus, &mut self.msg, nd.as_ref(), None);
+                    t.hex.show(ui, d, self.font_size, &mut t.view.follow, &mut t.view.focus, &mut self.msg, nd.as_ref(), None);
+                } else {
+                    self.editor(ui);
                 }
-                _ => self.editor(ui),
             });
         }
         // A binary file opened into a text compare pane (header button, menu, drop)
@@ -1147,10 +1393,12 @@ impl eframe::App for App {
             self.bin_from_pane(s, p);
         }
         self.confirm_dialog(&ctx);
+        self.close_list_dialog(&ctx);
         self.about_dialog(&ctx);
         self.settings_dialog(&ctx);
 
-        if self.doc.as_ref().is_some_and(|d| d.buf.index_progress().is_some()) {
+        // Index progress is shown in the status bar and on every tab
+        if self.tabs.iter().any(|t| t.big().is_some_and(|d| d.buf.index_progress().is_some())) {
             ctx.request_repaint_after(Duration::from_millis(150));
         }
     }
@@ -1162,6 +1410,86 @@ impl eframe::App for App {
 
 fn error_box(text: &str) {
     rfd::MessageDialog::new().set_level(rfd::MessageLevel::Error).set_title("BigEdit").set_description(text).show();
+}
+
+fn ask_yes_no(text: &str) -> bool {
+    rfd::MessageDialog::new()
+        .set_level(rfd::MessageLevel::Warning)
+        .set_title("BigEdit")
+        .set_description(text)
+        .set_buttons(rfd::MessageButtons::YesNo)
+        .show()
+        == rfd::MessageDialogResult::Yes
+}
+
+/// Read and decode a file for the editor engine in a background thread
+fn start_loading(path: PathBuf, cursor: u64) -> Loading {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let p = path.clone();
+    std::thread::spawn(move || {
+        let _ = tx.send(crate::core::rope_doc::load(&p));
+    });
+    let name = path.file_name().map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned());
+    Loading { path, name, rx, started: Instant::now(), cursor }
+}
+
+/// Save an editor document in its encoding; asks about lossy content first. Returns the status message (None: cancelled)
+fn save_editor(d: &mut EdDoc, dest: &std::path::Path, keep_bak: bool) -> Option<String> {
+    use crate::compare::encoding::Enc;
+    use crate::core::rope_doc::SaveError;
+    if d.had_errors && !ask_yes_no(&trf!("「{name}」讀取時有無法解碼的位元組（已換成 �），存檔後原本的位元組會遺失。\n\n仍要儲存嗎？", name = d.name)) {
+        return Some(tr("已取消儲存").into());
+    }
+    let started = Instant::now();
+    let mut enc = d.enc;
+    // UTF-8 is written straight from the rope; other encodings are encoded first
+    let bytes = if enc.encoding == encoding_rs::UTF_8 {
+        None
+    } else {
+        match d.encode(enc) {
+            Ok(b) => Some(b),
+            Err(u) => {
+                let chars: String = u.chars.iter().collect();
+                let q = trf!("有 {n} 個字元無法以 {enc} 表示：{chars}\n\n要改用 UTF-8 儲存嗎？（選「否」取消儲存）", n = u.count, enc = enc.name(), chars = chars);
+                if !ask_yes_no(&q) {
+                    return Some(tr("已取消儲存").into());
+                }
+                enc = Enc::UTF8;
+                None
+            }
+        }
+    };
+    let mut r = d.write(dest, enc, bytes, keep_bak);
+    // Possibly only the original's attributes could not be kept: ask, then retry without them
+    if let Err(SaveError::Merge(msg, tmp)) = &r {
+        let q = trf!("無法取代原檔：{msg}\n\n可能是無法保留原檔的屬性（權限、擁有者等設定）。\n仍要儲存嗎？新檔案會改用資料夾的預設權限。", msg = msg);
+        let tmp = tmp.clone();
+        r = if ask_yes_no(&q) {
+            d.enc = enc;
+            d.retry_replace(dest, &tmp, keep_bak)
+        } else {
+            EdDoc::discard_tmp(&tmp);
+            return Some(tr("已取消儲存，檔案未變更").into());
+        };
+    }
+    match r {
+        Ok(backup) => {
+            let mut m = trf!("已儲存 ({v1} ms)", v1 = format!("{:.0}", started.elapsed().as_secs_f64() * 1000.0));
+            match backup {
+                crate::core::fsutil::Backup::None => {}
+                crate::core::fsutil::Backup::Kept(p) => {
+                    m.push_str(&trf!("，原檔已備份為 {v1}", v1 = p.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned())))
+                }
+                crate::core::fsutil::Backup::Failed(e) => m.push_str(&trf!("。注意：{e}", e = e)),
+            }
+            m.push_str(&format!("  {}", enc.name()));
+            Some(m)
+        }
+        Err(SaveError::Merge(msg, _)) | Err(SaveError::Other(msg)) => {
+            error_box(&msg);
+            Some(msg)
+        }
+    }
 }
 
 /// What to show at startup
@@ -1181,6 +1509,11 @@ pub fn exit_code() -> i32 {
 }
 
 pub fn run(start: Start) -> io::Result<()> {
+    run_with(start, None)
+}
+
+/// `ipc`: this process is the single-instance window (normal start only, never compare / merge)
+pub fn run_with(start: Start, ipc: Option<crate::ipc::Server>) -> io::Result<()> {
     let cfg = Settings::load();
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("BigEdit")
@@ -1204,7 +1537,10 @@ pub fn run(start: Start) -> io::Result<()> {
         options,
         Box::new(|cc| {
             setup_fonts(&cc.egui_ctx);
-            Ok(Box::new(App::new(start, cfg)))
+            if let Some(s) = &ipc {
+                let _ = s.wake.ctx.set(cc.egui_ctx.clone());
+            }
+            Ok(Box::new(App::new(start, cfg, ipc)))
         }),
     )
     .map_err(|e| io::Error::other(e.to_string()))
@@ -1235,4 +1571,27 @@ fn os_pointer(ctx: &egui::Context) -> Option<egui::Pos2> {
 #[cfg(not(windows))]
 fn os_pointer(_: &egui::Context) -> Option<egui::Pos2> {
     None
+}
+
+const VK_SHIFT: i32 = 0x10;
+const VK_CONTROL: i32 = 0x11;
+
+/// Modifier held, read from the OS (egui gets no key events during a file drag)
+#[cfg(windows)]
+fn os_key(_: &egui::Context, vk: i32) -> bool {
+    #[link(name = "user32")]
+    extern "system" {
+        fn GetKeyState(vk: i32) -> i16;
+    }
+    // SAFETY: plain query, no pointers
+    unsafe { GetKeyState(vk) < 0 }
+}
+
+#[cfg(not(windows))]
+fn os_key(ctx: &egui::Context, vk: i32) -> bool {
+    ctx.input(|i| if vk == VK_SHIFT { i.modifiers.shift } else { i.modifiers.ctrl })
+}
+
+fn os_ctrl(ctx: &egui::Context) -> bool {
+    os_key(ctx, VK_CONTROL)
 }

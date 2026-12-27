@@ -6,6 +6,8 @@
 //! - bigedit --merge THEIRS BASE MINE -o MERGED [--title1..3 T]
 //! - bigedit --svn-merge BASE THEIRS MINE MERGED WCPATH, or the same 5 paths alone (svn merge-tool-cmd)
 
+use crate::i18n::tr;
+use crate::trf;
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, PartialEq)]
@@ -14,12 +16,8 @@ pub enum Cmd {
     Merge { theirs: PathBuf, base: PathBuf, mine: PathBuf, out: PathBuf, titles: Vec<Option<String>> },
 }
 
-pub const USAGE: &str = "比對 / 合併的命令列：
-  bigedit --diff A B [C] [--title1 名稱] [--title2 名稱] [--title3 名稱]
-  bigedit A B [C]                               （只給 2 或 3 個路徑也是比對）
-  bigedit -u -L 標題1 -L 標題2 A B                （svn --diff-cmd）
-  bigedit --merge THEIRS BASE MINE -o MERGED [--title1..3 名稱]
-  bigedit --svn-merge BASE THEIRS MINE MERGED WCPATH（svn merge-tool-cmd，也可省略 --svn-merge）";
+/// One literal with \n escapes (not a multi-line literal) so the i18n key matches; translate with tr() where shown
+pub const USAGE: &str = crate::i18n::n_("比對 / 合併的命令列：\n  bigedit --diff A B [C] [--title1 名稱] [--title2 名稱] [--title3 名稱]\n  bigedit A B [C]                               （只給 2 或 3 個路徑也是比對）\n  bigedit -u -L 標題1 -L 標題2 A B                （svn --diff-cmd）\n  bigedit --merge THEIRS BASE MINE -o MERGED [--title1..3 名稱]\n  bigedit --svn-merge BASE THEIRS MINE MERGED WCPATH（svn merge-tool-cmd，也可省略 --svn-merge）");
 
 /// Compare / merge command, or None when the arguments are for another mode. args excludes the program name
 pub fn parse(args: &[String]) -> Option<Result<Cmd, String>> {
@@ -35,7 +33,7 @@ pub fn parse(args: &[String]) -> Option<Result<Cmd, String>> {
     // Bare paths (e.g. TortoiseSVN with no parameters configured passes "%base %mine"): 2 or 3 compare, more is an error
     if args.len() >= 2 && args.iter().all(|a| !a.starts_with('-')) {
         if args.len() > 3 {
-            return Some(Err(format!("收到 {} 個路徑：比對需要 2 或 3 個，合併請加 --merge", args.len())));
+            return Some(Err(trf!("收到 {v1} 個路徑：比對需要 2 或 3 個，合併請加 --merge", v1 = args.len())));
         }
         let paths = args.iter().map(PathBuf::from).collect();
         return Some(Ok(Cmd::Compare { paths, titles: vec![None; args.len()] }));
@@ -46,10 +44,10 @@ pub fn parse(args: &[String]) -> Option<Result<Cmd, String>> {
 /// svn merge-tool-cmd: BASE THEIRS MINE MERGED WCPATH
 fn parse_svn_merge(a: &[String]) -> Result<Cmd, String> {
     let [base, theirs, mine, out, wc] = a else {
-        return Err(format!("--svn-merge 需要 5 個路徑（BASE THEIRS MINE MERGED WCPATH），收到 {} 個", a.len()));
+        return Err(trf!("--svn-merge 需要 5 個路徑（BASE THEIRS MINE MERGED WCPATH），收到 {v1} 個", v1 = a.len()));
     };
     let name = Path::new(wc).file_name().map_or_else(|| wc.clone(), |n| n.to_string_lossy().into_owned());
-    let titles = ["theirs", "合併結果", "mine"].iter().map(|t| Some(format!("{name}（{t}）"))).collect();
+    let titles = ["theirs", tr("合併結果"), "mine"].iter().map(|t| Some(trf!("{name}（{t}）", name = name, t = t))).collect();
     let p = PathBuf::from;
     Ok(Cmd::Merge { theirs: p(theirs), base: p(base), mine: p(mine), out: p(out), titles })
 }
@@ -63,7 +61,7 @@ fn parse_options(args: &[String], svn: bool) -> Result<Cmd, String> {
     let mut out = None;
     let mut it = args.iter().skip(usize::from(args[0] == "--diff" || merge));
     while let Some(a) = it.next() {
-        let mut value = || it.next().cloned().ok_or_else(|| format!("{a} 後面缺少值"));
+        let mut value = || it.next().cloned().ok_or_else(|| trf!("{a} 後面缺少值", a = a));
         match a.as_str() {
             "--title1" | "--title2" | "--title3" => {
                 let i = (a.as_bytes()[7] - b'1') as usize;
@@ -79,19 +77,19 @@ fn parse_options(args: &[String], svn: bool) -> Result<Cmd, String> {
             "-o" if merge => out = Some(PathBuf::from(value()?)),
             // svn passes diff options (-u, -b, -w, --ignore-eol-style, ...): not used
             _ if svn && a.starts_with('-') && a.len() > 1 => {}
-            _ if a.starts_with("--") => return Err(format!("不明的參數：{a}")),
+            _ if a.starts_with("--") => return Err(trf!("不明的參數：{a}", a = a)),
             _ => paths.push(PathBuf::from(a)),
         }
     }
     if merge {
-        let Some(out) = out else { return Err("--merge 需要 -o 指定合併結果的檔案".into()) };
+        let Some(out) = out else { return Err(tr("--merge 需要 -o 指定合併結果的檔案").into()) };
         let Ok([theirs, base, mine]) = <[PathBuf; 3]>::try_from(paths) else {
-            return Err("--merge 需要 3 個檔案：THEIRS BASE MINE".into());
+            return Err(tr("--merge 需要 3 個檔案：THEIRS BASE MINE").into());
         };
         return Ok(Cmd::Merge { theirs, base, mine, out, titles });
     }
     if !(2..=3).contains(&paths.len()) {
-        return Err(format!("--diff 需要 2 或 3 個檔案，收到 {} 個", paths.len()));
+        return Err(trf!("--diff 需要 2 或 3 個檔案，收到 {v1} 個", v1 = paths.len()));
     }
     titles.truncate(paths.len());
     Ok(Cmd::Compare { paths, titles })

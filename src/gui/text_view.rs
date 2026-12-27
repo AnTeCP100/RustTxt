@@ -1,6 +1,8 @@
 //! Text view component: draws visible lines, scrollbars, line numbers; handles keyboard / mouse / IME.
 //! Used by the main editor and by each compare pane.
 
+use crate::i18n::tr;
+use crate::trf;
 use super::*;
 use super::widgets::HIGHLIGHT;
 
@@ -11,7 +13,12 @@ const SEL_STRIP_W: f32 = 8.0;
 
 fn normalize_newlines(s: &str, nl: &[u8]) -> Vec<u8> {
     let s = s.replace("\r\n", "\n");
-    if nl == b"\r\n" { s.replace('\n', "\r\n").into_bytes() } else { s.into_bytes() }
+    match nl {
+        b"\r\n" => s.replace('\n', "\r\n").into_bytes(),
+        // CR-only files (editor mode)
+        b"\r" => s.replace('\n', "\r").into_bytes(),
+        _ => s.into_bytes(),
+    }
 }
 
 /// Scroll / cursor-follow / IME state of one text view
@@ -90,26 +97,18 @@ impl TextView {
         TextView { focus: true, ..Default::default() }
     }
 
-    pub fn reset(&mut self) {
-        self.top = 0;
-        self.col_off = 0;
-        self.hmax = 0;
-        self.preedit.clear();
-        self.focus = true;
-    }
-
     /// 0-based line at the top of the view (None while the line index is not ready)
-    pub fn top_line(&self, d: &Doc) -> Option<u64> {
-        d.buf.line_of(self.top)
+    pub fn top_line<D: TextDoc + ?Sized>(&self, d: &D) -> Option<u64> {
+        d.line_of(self.top)
     }
 
-    pub fn scroll_to_line(&mut self, d: &Doc, line: u64) {
-        if let Some(off) = d.buf.offset_of_line(line) {
+    pub fn scroll_to_line<D: TextDoc + ?Sized>(&mut self, d: &D, line: u64) {
+        if let Some(off) = d.offset_of_line(line) {
             self.top = off;
         }
     }
 
-    pub fn show(&mut self, ui: &mut egui::Ui, d: &mut Doc, o: &ViewOpts) -> ViewOut {
+    pub fn show<D: TextDoc + ?Sized>(&mut self, ui: &mut egui::Ui, d: &mut D, o: &ViewOpts) -> ViewOut {
         let mut out = ViewOut::default();
         let rect = ui.available_rect_before_wrap();
         let resp = ui.allocate_rect(rect, Sense::click_and_drag());
@@ -121,7 +120,7 @@ impl TextView {
 
         let font = FontId::monospace(o.font_size);
         let (char_w, line_h) = ctx.fonts_mut(|f| (f.glyph_width(&font, '0'), f.row_height(&font)));
-        let digits = if o.line_numbers { d.buf.line_count().map_or(0, |n| n.to_string().len().max(3)) } else { 0 };
+        let digits = if o.line_numbers { d.line_count().map_or(0, |n| n.to_string().len().max(3)) } else { 0 };
         let num_w = if digits > 0 { digits as f32 * char_w + 2.0 * PAD_X } else { 0.0 };
         let gutter_w = SEL_STRIP_W + num_w;
         // Horizontal scrollbar along the bottom; the text area ends above it
@@ -155,7 +154,7 @@ impl TextView {
                         self.follow = 1;
                     }
                     Event::Paste(t) => {
-                        let b = normalize_newlines(&t, d.newline);
+                        let b = normalize_newlines(&t, d.newline());
                         d.insert(&b);
                         d.break_undo_group();
                         self.follow = 1;
@@ -196,7 +195,7 @@ impl TextView {
                 self.wheel_acc -= delta.y / line_h;
                 let n = self.wheel_acc.trunc();
                 if n != 0.0 {
-                    self.top = d.move_lines(d.line_start(self.top.min(d.buf.len())), n as i64);
+                    self.top = d.move_lines(d.line_start(self.top.min(d.len())), n as i64);
                     self.wheel_acc -= n;
                 }
             }
@@ -207,11 +206,12 @@ impl TextView {
         }
 
         // ---- scrollbar ----
-        let len = d.buf.len();
-        let total_lines = d.buf.line_count();
+        let len = d.len();
+        let total_lines = d.line_count();
         let track_h = sb_rect.height();
         let thumb_h = match total_lines {
-            Some(n) if n > 0 => (track_h * rows as f32 / n as f32).clamp(24.0, track_h),
+            // max/min, not clamp: clamp panics when the view is shorter than 24 px
+            Some(n) if n > 0 => (track_h * rows as f32 / n as f32).max(24.0).min(track_h),
             _ => 24.0,
         };
         let sb_resp = ui.interact(sb_rect, id.with("scrollbar"), Sense::click_and_drag());
@@ -227,7 +227,7 @@ impl TextView {
 
         // ---- horizontal scrollbar ----
         let hrange = self.hmax.max(self.col_off + self.cols).max(1);
-        let hthumb_w = (hb_rect.width() * self.cols as f32 / hrange as f32).clamp(24.0, hb_rect.width());
+        let hthumb_w = (hb_rect.width() * self.cols as f32 / hrange as f32).max(24.0).min(hb_rect.width());
         let hb_resp = ui.interact(hb_rect, id.with("hscrollbar"), Sense::click_and_drag());
         if hb_resp.is_pointer_button_down_on() {
             if let Some(p) = hb_resp.interact_pointer_pos() {
@@ -261,13 +261,12 @@ impl TextView {
                 let lines = visible_lines(d, self.top, rows);
                 let line = d.line_start(pos_to_offset(d, &lines, p, rect.top(), text_rect.left(), line_h, char_w, 0));
                 if pressed {
-                    self.line_anchor = if shift { d.line_start(d.anchor.unwrap_or(d.cursor)) } else { line };
+                    self.line_anchor = if shift { d.line_start(d.anchor().unwrap_or(d.cursor())) } else { line };
                 }
                 let after = |ls: u64| d.next_line(ls).unwrap_or(len);
                 let (a, c) = if line >= self.line_anchor { (self.line_anchor, after(line)) } else { (after(self.line_anchor), line) };
-                d.anchor = Some(a);
-                d.cursor = c;
-                d.want_col = None;
+                d.set_sel(Some(a), c);
+                d.set_want_col(None);
                 d.break_undo_group();
                 self.follow = 1;
             }
@@ -287,7 +286,7 @@ impl TextView {
                 let lines = visible_lines(d, self.top, rows);
                 let off = pos_to_offset(d, &lines, p, rect.top(), text_rect.left(), line_h, char_w, self.col_off);
                 d.set_cursor(off, !pressed || shift);
-                d.want_col = None;
+                d.set_want_col(None);
                 d.break_undo_group();
                 self.follow = 1;
             }
@@ -300,7 +299,7 @@ impl TextView {
         match std::mem::take(&mut self.follow) {
             0 => {}
             mode => {
-                let cls = d.line_start(d.cursor);
+                let cls = d.line_start(d.cursor());
                 if mode == 2 {
                     if !lines.contains(&cls) || lines.len() < rows {
                         self.top = d.move_lines(cls, -(rows as i64 / 3));
@@ -310,7 +309,7 @@ impl TextView {
                 } else if !visible_lines(d, self.top, rows).contains(&cls) {
                     self.top = d.move_lines(cls, -(rows as i64 - 1));
                 }
-                let cx = d.col_of(cls, d.cursor) + self.preedit.chars().count() * 2;
+                let cx = d.col_of(cls, d.cursor()) + self.preedit.chars().count() * 2;
                 let margin = (self.cols / 6).min(8);
                 if cx < self.col_off + margin.min(self.col_off) {
                     self.col_off = cx.saturating_sub(margin);
@@ -324,8 +323,8 @@ impl TextView {
 
         // ---- drawing ----
         let lines = visible_lines(d, self.top, rows);
-        let first_line = d.buf.line_of(self.top);
-        let cls = d.line_start(d.cursor);
+        let first_line = d.line_of(self.top);
+        let cls = d.line_start(d.cursor());
         let sel = d.selection();
         let text_color = visuals.text_color();
         let weak = visuals.weak_text_color();
@@ -359,7 +358,7 @@ impl TextView {
             self.hmax = self.hmax.max(w + 1);
             // Bytes of this line within the visible range (shared by highlight and text)
             let need = ((self.col_off + self.cols) as u64 * 4 + 16).min(MAX_LINE_READ);
-            let bytes = d.buf.read(ls, le.min(ls + need));
+            let bytes = d.read(ls, le.min(ls + need));
             // Intra-line differences
             if let Some(dc) = &deco {
                 for (c0, c1) in span_cols(&bytes, dc.spans) {
@@ -398,7 +397,7 @@ impl TextView {
             let fg = o.decor.zip(line_no).and_then(|(dc, n)| dc.fg(n)).unwrap_or(&[]);
             paint_line(&text_painter, &bytes, self.col_off, self.cols, text_rect.left(), y, char_w, &font, text_color, weak, fg);
             if ls == cls {
-                cursor_pos = Some(pos2(col_x(d.col_of(ls, d.cursor)), y));
+                cursor_pos = Some(pos2(col_x(d.col_of(ls, d.cursor())), y));
             }
         }
 
@@ -467,8 +466,8 @@ impl TextView {
     }
 
     /// Keep the top line at or above max_top
-    fn clamp_top(&mut self, d: &Doc, max_top: Option<u64>) {
-        if let (Some(max), Some(top)) = (max_top, d.buf.line_of(self.top)) {
+    fn clamp_top<D: TextDoc + ?Sized>(&mut self, d: &D, max_top: Option<u64>) {
+        if let (Some(max), Some(top)) = (max_top, d.line_of(self.top)) {
             if top > max {
                 self.scroll_to_line(d, max);
             }
@@ -479,16 +478,33 @@ impl TextView {
 impl App {
     /// Main editor (normal mode)
     pub(super) fn editor(&mut self, ui: &mut egui::Ui) {
-        let Some(d) = self.doc.as_mut() else {
+        let Some(t) = self.tabs.get_mut(self.active) else {
             let rect = ui.available_rect_before_wrap();
             ui.allocate_rect(rect, Sense::hover());
             let painter = ui.painter_at(rect);
             painter.rect_filled(rect, 0.0, ui.visuals().extreme_bg_color);
-            painter.text(rect.center(), Align2::CENTER_CENTER, "拖放檔案到這裡，或按 Ctrl+O 開啟", FontId::proportional(18.0), ui.visuals().weak_text_color());
+            painter.text(rect.center(), Align2::CENTER_CENTER, tr("拖放檔案到這裡，或按 Ctrl+O 開啟"), FontId::proportional(18.0), ui.visuals().weak_text_color());
             return;
         };
-        let needle = if self.highlight { search_needle(d) } else { None };
-        let out = self.view.show(ui, d, &ViewOpts { font_size: self.font_size, needle: needle.as_ref(), decor: None, line_numbers: true, max_top: None });
+        let opts = |needle| ViewOpts { font_size: self.font_size, needle, decor: None, line_numbers: true, max_top: None };
+        let out = match &mut t.body {
+            Body::Big(d) => {
+                let needle = if self.highlight { search_needle(d) } else { None };
+                t.view.show(ui, d, &opts(needle.as_ref()))
+            }
+            Body::Edit(d) => {
+                let needle = if self.highlight { search_needle(d) } else { None };
+                t.view.show(ui, d, &opts(needle.as_ref()))
+            }
+            Body::Loading(l) => {
+                let rect = ui.available_rect_before_wrap();
+                ui.allocate_rect(rect, Sense::hover());
+                let painter = ui.painter_at(rect);
+                painter.rect_filled(rect, 0.0, ui.visuals().extreme_bg_color);
+                painter.text(rect.center(), Align2::CENTER_CENTER, trf!("載入中… {name}", name = l.name), FontId::proportional(18.0), ui.visuals().weak_text_color());
+                return;
+            }
+        };
         if let Some(m) = out.msg {
             self.msg = m;
         }
@@ -496,8 +512,8 @@ impl App {
 }
 
 /// Search string to highlight (last search; parsed bytes for hex search)
-pub(crate) fn search_needle(d: &Doc) -> Option<Pattern> {
-    if d.last_search.trim().is_empty() {
+pub(crate) fn search_needle<D: TextDoc + ?Sized>(d: &D) -> Option<Pattern> {
+    if d.last_search().trim().is_empty() {
         return None;
     }
     d.search_pattern().ok().filter(|p| !p.is_empty())
@@ -533,20 +549,20 @@ fn span_cols(bytes: &[u8], ranges: &[std::ops::Range<usize>]) -> Vec<(usize, usi
 }
 
 /// Handle editor keys; returns true if the cursor or content changed
-fn handle_key(d: &mut Doc, key: Key, m: Modifiers, rows: usize, top: &mut u64) -> bool {
+fn handle_key<D: TextDoc + ?Sized>(d: &mut D, key: Key, m: Modifiers, rows: usize, top: &mut u64) -> bool {
     let (shift, cmd) = (m.shift, m.command);
     let page = rows.saturating_sub(1).max(1) as i64;
     if !matches!(key, Key::ArrowUp | Key::ArrowDown | Key::PageUp | Key::PageDown) {
-        d.want_col = None;
+        d.set_want_col(None);
     }
     match key {
         Key::ArrowLeft => match d.selection() {
             Some((s, _)) if !shift => d.set_cursor(s, false),
-            _ => d.set_cursor(d.prev_char(d.cursor), shift),
+            _ => d.set_cursor(d.prev_char(d.cursor()), shift),
         },
         Key::ArrowRight => match d.selection() {
             Some((_, e)) if !shift => d.set_cursor(e, false),
-            _ => d.set_cursor(d.next_char(d.cursor), shift),
+            _ => d.set_cursor(d.next_char(d.cursor()), shift),
         },
         Key::ArrowUp => d.move_vert(-1, shift),
         Key::ArrowDown => d.move_vert(1, shift),
@@ -559,9 +575,9 @@ fn handle_key(d: &mut Doc, key: Key, m: Modifiers, rows: usize, top: &mut u64) -
             *top = d.move_lines(*top, page);
         }
         Key::Home if cmd => d.set_cursor(0, shift),
-        Key::End if cmd => d.set_cursor(d.buf.len(), shift),
-        Key::Home => d.set_cursor(d.line_start(d.cursor), shift),
-        Key::End => d.set_cursor(d.line_end(d.cursor), shift),
+        Key::End if cmd => d.set_cursor(d.len(), shift),
+        Key::Home => d.set_cursor(d.line_start(d.cursor()), shift),
+        Key::End => d.set_cursor(d.line_end(d.cursor()), shift),
         Key::Backspace => d.backspace(),
         Key::Delete => d.delete_forward(),
         Key::Enter => d.insert_newline(),
@@ -576,14 +592,14 @@ fn handle_key(d: &mut Doc, key: Key, m: Modifiers, rows: usize, top: &mut u64) -
         Key::Y if cmd => {
             d.redo();
         }
-        Key::Escape => d.anchor = None,
+        Key::Escape => d.set_sel(None, d.cursor()),
         _ => return false,
     }
     true
 }
 
 /// Line start offsets of up to rows lines from top
-fn visible_lines(d: &Doc, top: u64, rows: usize) -> Vec<u64> {
+fn visible_lines<D: TextDoc + ?Sized>(d: &D, top: u64, rows: usize) -> Vec<u64> {
     let mut v = Vec::with_capacity(rows);
     let mut off = Some(top);
     while let Some(ls) = off {
@@ -597,25 +613,25 @@ fn visible_lines(d: &Doc, top: u64, rows: usize) -> Vec<u64> {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn pos_to_offset(d: &Doc, lines: &[u64], p: Pos2, top_y: f32, text_x: f32, line_h: f32, char_w: f32, col_off: usize) -> u64 {
+fn pos_to_offset<D: TextDoc + ?Sized>(d: &D, lines: &[u64], p: Pos2, top_y: f32, text_x: f32, line_h: f32, char_w: f32, col_off: usize) -> u64 {
     if p.y < top_y {
         return lines.first().copied().map_or(0, |ls| d.offset_at_col(ls, 0));
     }
     let row = ((p.y - top_y) / line_h).floor() as usize;
     let Some(&ls) = lines.get(row).or(lines.last()) else { return 0 };
     if row >= lines.len() && d.next_line(ls).is_none() {
-        return d.buf.len();
+        return d.len();
     }
     let col = ((p.x - text_x) / char_w + 0.5).max(0.0) as usize + col_off;
     d.offset_at_col(ls, col)
 }
 
 /// Double click: select the word under the cursor (alphanumerics/underscore, or a run of non-ASCII chars)
-fn select_word(d: &mut Doc) {
-    let ls = d.line_start(d.cursor);
-    let le = d.line_end(d.cursor);
-    let a = ls.max(d.cursor.saturating_sub(4096));
-    let bytes = d.buf.read(a, le.min(d.cursor + 4096));
+fn select_word<D: TextDoc + ?Sized>(d: &mut D) {
+    let ls = d.line_start(d.cursor());
+    let le = d.line_end(d.cursor());
+    let a = ls.max(d.cursor().saturating_sub(4096));
+    let bytes = d.read(a, le.min(d.cursor() + 4096));
     let class = |c: Option<char>| match c {
         Some(c) if c.is_alphanumeric() && c.is_ascii() || c == '_' => 1,
         Some(c) if c.is_whitespace() => 0,
@@ -630,7 +646,7 @@ fn select_word(d: &mut Doc) {
         chars.push((a + i as u64, a + (i + l) as u64, class(c)));
         i += l;
     }
-    let Some(k) = chars.iter().position(|&(s, e, _)| s <= d.cursor && d.cursor < e).or(chars.len().checked_sub(1)) else { return };
+    let Some(k) = chars.iter().position(|&(s, e, _)| s <= d.cursor() && d.cursor() < e).or(chars.len().checked_sub(1)) else { return };
     let cl = chars[k].2;
     let mut s = k;
     while s > 0 && chars[s - 1].2 == cl {
@@ -640,8 +656,7 @@ fn select_word(d: &mut Doc) {
     while e + 1 < chars.len() && chars[e + 1].2 == cl {
         e += 1;
     }
-    d.anchor = Some(chars[s].0);
-    d.cursor = chars[e].1;
+    d.set_sel(Some(chars[s].0), chars[e].1);
 }
 
 /// Draw a line: ASCII runs are drawn together, other chars one by one on the column grid so they match the cursor position

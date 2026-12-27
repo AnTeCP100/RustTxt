@@ -90,12 +90,40 @@ impl Ctl {
     }
 }
 
-fn line_start(t: &Text, off: u64) -> u64 {
-    t.rfind_byte(b'\n', off).map_or(0, |p| p + 1)
+/// Text a find-all can run on in a background thread: the big-file snapshot (Text) or an editor rope snapshot.
+/// Positions are byte offsets
+pub trait Source: Send + 'static {
+    fn len(&self) -> u64;
+    fn version(&self) -> u64;
+    fn line_start(&self, off: u64) -> u64;
+    /// Last byte of the line break of off's line (EOF if none); +1 is the next line start
+    fn line_end(&self, off: u64) -> u64;
+    fn line_of(&self, off: u64) -> Option<u64>;
+    /// First match lying entirely within [from, end)
+    fn find_pat(&self, pat: &Pattern, from: u64, end: u64) -> Option<u64>;
+    /// Last match lying entirely within [lo, end)
+    fn rfind_pat(&self, pat: &Pattern, lo: u64, end: u64) -> Option<u64>;
+    /// Fill in line numbers if an index finished after the snapshot
+    fn refresh_lines(&mut self) {}
+}
+
+impl Source for Text {
+    fn len(&self) -> u64 { Text::len(self) }
+    fn version(&self) -> u64 { Text::version(self) }
+    fn line_start(&self, off: u64) -> u64 { self.rfind_byte(b'\n', off).map_or(0, |p| p + 1) }
+    fn line_end(&self, off: u64) -> u64 { self.find_byte(b'\n', off).unwrap_or(Text::len(self)) }
+    fn line_of(&self, off: u64) -> Option<u64> { Text::line_of(self, off) }
+    fn find_pat(&self, pat: &Pattern, from: u64, end: u64) -> Option<u64> { Text::find_pat(self, pat, from, end) }
+    fn rfind_pat(&self, pat: &Pattern, lo: u64, end: u64) -> Option<u64> { Text::rfind_pat(self, pat, lo, end) }
+    fn refresh_lines(&mut self) { Text::refresh_lines(self); }
+}
+
+fn line_start<S: Source>(t: &S, off: u64) -> u64 {
+    t.line_start(off)
 }
 
 /// First match starting in [from, end); searched in windows so it can be cancelled
-fn find_chunked(t: &Text, pat: &Pattern, from: u64, end: u64, ctl: &Ctl) -> Result<Option<u64>, Cancelled> {
+fn find_chunked<S: Source>(t: &S, pat: &Pattern, from: u64, end: u64, ctl: &Ctl) -> Result<Option<u64>, Cancelled> {
     let n = pat.len() as u64;
     let mut w = from;
     while w < end {
@@ -112,7 +140,7 @@ fn find_chunked(t: &Text, pat: &Pattern, from: u64, end: u64, ctl: &Ctl) -> Resu
 }
 
 /// Last match lying entirely within [lo, end); searched in windows so it can be cancelled
-fn rfind_chunked(t: &Text, pat: &Pattern, lo: u64, end: u64, ctl: &Ctl) -> Result<Option<u64>, Cancelled> {
+fn rfind_chunked<S: Source>(t: &S, pat: &Pattern, lo: u64, end: u64, ctl: &Ctl) -> Result<Option<u64>, Cancelled> {
     let n = pat.len() as u64;
     if end < lo + n {
         return Ok(None);
@@ -132,8 +160,8 @@ fn rfind_chunked(t: &Text, pat: &Pattern, lo: u64, end: u64, ctl: &Ctl) -> Resul
 }
 
 /// Build one line result: first is the line's first match
-fn make_hit(t: &Text, pat: &Pattern, ls: u64, first: u64) -> Hit {
-    let le = t.find_byte(b'\n', first).unwrap_or(t.len());
+fn make_hit<S: Source>(t: &S, pat: &Pattern, ls: u64, first: u64) -> Hit {
+    let le = t.line_end(first);
     let mut count = 1;
     let mut q = first;
     while count < MAX_COUNT_PER_LINE {
@@ -149,7 +177,7 @@ fn make_hit(t: &Text, pat: &Pattern, ls: u64, first: u64) -> Hit {
 }
 
 /// From line start from onward, collect up to want lines. Returns (results, start of next batch)
-fn collect_after(t: &Text, pat: &Pattern, from: u64, want: usize, ctl: &Ctl, out: &mut Vec<Hit>) -> Result<Option<u64>, Cancelled> {
+fn collect_after<S: Source>(t: &S, pat: &Pattern, from: u64, want: usize, ctl: &Ctl, out: &mut Vec<Hit>) -> Result<Option<u64>, Cancelled> {
     let len = t.len();
     let mut pos = from;
     let mut got = 0;
@@ -171,7 +199,7 @@ fn collect_after(t: &Text, pat: &Pattern, from: u64, want: usize, ctl: &Ctl, out
 
 /// From line start before backward (excluding before's line), collect up to want lines (added bottom-up to out).
 /// Returns the start of the next backward batch
-fn collect_before(t: &Text, pat: &Pattern, before: u64, want: usize, ctl: &Ctl, out: &mut Vec<Hit>) -> Result<Option<u64>, Cancelled> {
+fn collect_before<S: Source>(t: &S, pat: &Pattern, before: u64, want: usize, ctl: &Ctl, out: &mut Vec<Hit>) -> Result<Option<u64>, Cancelled> {
     let mut limit = before;
     let mut got = 0;
     while limit > 0 {
@@ -180,7 +208,7 @@ fn collect_before(t: &Text, pat: &Pattern, before: u64, want: usize, ctl: &Ctl, 
             return Ok(Some(limit));
         }
         let ls = line_start(t, p);
-        let le = t.find_byte(b'\n', ls).unwrap_or(t.len());
+        let le = t.line_end(ls);
         // First match in this line (falls back to p for special cases such as a query containing a newline)
         let first = t.find_pat(pat, ls, le.max(p + pat.len() as u64)).unwrap_or(p);
         let hit = make_hit(t, pat, ls, first);
@@ -193,7 +221,7 @@ fn collect_before(t: &Text, pat: &Pattern, before: u64, want: usize, ctl: &Ctl, 
 }
 
 /// Find all. start may be any offset; it is aligned to its line start.
-pub fn search(t: &Text, pat: &Pattern, start: u64, dir: Dir, lines: usize, ctl: &Ctl) -> Batch {
+pub fn search<S: Source>(t: &S, pat: &Pattern, start: u64, dir: Dir, lines: usize, ctl: &Ctl) -> Batch {
     let mut batch = Batch { version: t.version(), ..Default::default() };
     if pat.is_empty() {
         return batch;
@@ -234,8 +262,8 @@ pub struct Job {
 }
 
 impl Job {
-    /// Start searching in a background thread. text should be a snapshot from `Buffer::snapshot()`.
-    pub fn spawn(mut text: Text, pat: Pattern, start: u64, dir: Dir, lines: usize) -> Job {
+    /// Start searching in a background thread on a snapshot (`Buffer::snapshot()` or `EdDoc::snapshot()`).
+    pub fn spawn<S: Source>(mut text: S, pat: Pattern, start: u64, dir: Dir, lines: usize) -> Job {
         let ctl = Arc::new(Ctl::default());
         // Progress denominator: max bytes scanned
         let total = match dir {

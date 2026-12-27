@@ -1,6 +1,8 @@
 //! Explorer context menu (classic HKCU verbs) and the comparison queue.
 //! Verbs are rewritten on every queue change so the menu matches the queue state.
 
+use crate::i18n::tr;
+use crate::trf;
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -8,7 +10,7 @@ use std::path::{Path, PathBuf};
 pub const MAX_QUEUE: usize = 2;
 
 fn queue_path() -> io::Result<PathBuf> {
-    crate::settings::app_dir().map(|d| d.join("queue.txt")).ok_or_else(|| io::Error::other("找不到使用者資料夾"))
+    crate::settings::app_dir().map(|d| d.join("queue.txt")).ok_or_else(|| io::Error::other(tr("找不到使用者資料夾")))
 }
 
 /// Queued paths, oldest first
@@ -40,7 +42,7 @@ fn write_queue(q: &[PathBuf]) -> io::Result<()> {
 pub fn enqueue(file: &Path) -> io::Result<()> {
     let mut q = queue();
     if q.len() >= MAX_QUEUE {
-        return Err(io::Error::other(format!("比對佇列已滿（最多 {MAX_QUEUE} 個）")));
+        return Err(io::Error::other(trf!("比對佇列已滿（最多 {MAX_QUEUE} 個）", MAX_QUEUE = MAX_QUEUE)));
     }
     q.push(std::path::absolute(file)?);
     write_queue(&q)
@@ -144,7 +146,7 @@ mod reg {
         false
     }
     pub fn write_verbs(_queued: usize) -> io::Result<()> {
-        Err(io::Error::other("只支援 Windows"))
+        Err(io::Error::other(tr("只支援 Windows")))
     }
     pub fn unregister() -> io::Result<()> {
         Ok(())
