@@ -19,7 +19,7 @@ const STEP: usize = 64;
 /// Longer lines are not highlighted (minified code would be slow)
 const MAX_LINE: usize = 4096;
 
-fn syntaxes() -> &'static SyntaxSet {
+pub(crate) fn syntaxes() -> &'static SyntaxSet {
     static S: OnceLock<SyntaxSet> = OnceLock::new();
     S.get_or_init(SyntaxSet::load_defaults_newlines)
 }
@@ -27,6 +27,25 @@ fn syntaxes() -> &'static SyntaxSet {
 fn themes() -> &'static ThemeSet {
     static T: OnceLock<ThemeSet> = OnceLock::new();
     T.get_or_init(|| syntect::dumps::from_binary(include_bytes!("../../assets/themes.themedump")))
+}
+
+pub(crate) fn theme(dark: bool) -> &'static syntect::highlighting::Theme {
+    &themes().themes[if dark { "dark" } else { "light" }]
+}
+
+/// Colors of one parsed line; `content` = bytes before the line break (0 = too long, no colors)
+pub(crate) fn line_colors(hs: &mut HighlightState, ops: &[(usize, syntect::parsing::ScopeStackOp)], line: &str, content: usize, hl: &Highlighter) -> LineColors {
+    let mut colors = LineColors::new();
+    let mut at = 0;
+    for (style, piece) in HighlightIterator::new(hs, ops, line, hl) {
+        let r = at..(at + piece.len()).min(content);
+        at += piece.len();
+        if r.start < r.end {
+            let c = style.foreground;
+            colors.push((r, Color32::from_rgba_unmultiplied(c.r, c.g, c.b, c.a)));
+        }
+    }
+    colors
 }
 
 /// Text colors of one line: byte ranges within the line content

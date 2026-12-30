@@ -221,7 +221,14 @@ impl App {
                 });
             }
             if ui.button(tr("設定")).clicked() {
-                self.settings_dlg = Some((crate::shell::is_registered(), self.cfg.single_instance, self.cfg.lang.clone(), self.cfg.editor_max_mb));
+                self.settings_dlg = Some(SettingsDlg {
+                    shell: crate::shell::is_registered(),
+                    single: self.cfg.single_instance,
+                    lang: self.cfg.lang.clone(),
+                    editor_mb: self.cfg.editor_max_mb,
+                    restore_tabs: self.cfg.restore_tabs,
+                    restore_unsaved: self.cfg.restore_unsaved,
+                });
             }
             if ui.button(tr("關於")).clicked() {
                 self.about_open = true;
@@ -252,6 +259,9 @@ impl App {
             }
             let (enter, shift) = ui.input(|i| (i.key_pressed(Key::Enter), i.modifiers.shift));
             let enter = r.lost_focus() && enter;
+            if enter {
+                super::widgets::consume_enter(ui);
+            }
             let mut go = false;
             if kind == PromptKind::Find {
                 let comparing = self.compare.is_some();
@@ -326,6 +336,7 @@ impl App {
                 return;
             };
             match &t.body {
+                Body::Parked(..) => {}
                 Body::Loading(l) => {
                     ui.spinner();
                     ui.label(trf!("載入中… {name}", name = l.name));
@@ -389,6 +400,10 @@ impl App {
                     ui.label(d.eol_name());
                     ui.separator();
                     ui.label(d.enc.name());
+                    if let super::ed_syntax::TabSyntax::On(s) = &t.syn {
+                        ui.separator();
+                        ui.label(s.lang());
+                    }
                 }
             }
             if !self.msg.is_empty() {

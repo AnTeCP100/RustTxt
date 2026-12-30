@@ -12,14 +12,18 @@
 mod bin_compare;
 mod compare_view;
 mod dialogs;
+mod ed_syntax;
 mod findall;
 mod hex;
 mod icons;
 mod menu;
+mod session;
+mod snapshot;
 mod syntax;
 mod tabs;
 mod text_view;
 mod toolbar;
+mod watch;
 pub(crate) mod widgets;
 
 use crate::i18n::tr;
@@ -27,6 +31,7 @@ use crate::trf;
 use crate::core::doc::{char_width, decode, human, to_hex, Doc, MAX_LINE_READ};
 use findall::FindAll;
 use hex::HexView;
+use session::{SavedTab, SessionState};
 use tabs::{Body, CloseList, Loading, Tab, TabPos};
 use crate::core::rope_doc::{EdDoc, Loaded};
 use crate::core::textdoc::TextDoc;
@@ -75,6 +80,10 @@ pub struct App {
     quit_after_save: bool,
     /// Single instance: paths sent by later "Open with BigEdit" processes
     ipc: Option<crate::ipc::Server>,
+    /// Remembered tabs (session.ini)
+    session: SessionState,
+    /// External change detection
+    watch: watch::WatchState,
     /// Active compare session (replaces the editor while open)
     compare: Option<Compare>,
     /// Active binary compare (replaces the editor while open; never together with `compare`)
@@ -100,8 +109,8 @@ pub struct App {
     quit: bool,
     title: String,
     about_open: bool,
-    /// Settings dialog while open: context menu, single instance, language, editor size limit (MB)
-    settings_dlg: Option<(bool, bool, String, u32)>,
+    /// Settings dialog while open
+    settings_dlg: Option<SettingsDlg>,
     icon_tex: Option<egui::TextureHandle>,
     /// Highlight the search string in the editor
     highlight: bool,
@@ -116,6 +125,17 @@ pub struct App {
     cfg_pending: Option<(Settings, Instant)>,
     /// Writing bigedit.ini failed once; stop retrying
     cfg_failed: bool,
+}
+
+/// Values edited in the settings dialog
+#[derive(Clone)]
+struct SettingsDlg {
+    shell: bool,
+    single: bool,
+    lang: String,
+    editor_mb: u32,
+    restore_tabs: bool,
+    restore_unsaved: bool,
 }
 
 /// Settings are written this long after the last change
@@ -164,6 +184,8 @@ impl App {
             tab_pos: TabPos::from_u8(cfg.tab_pos),
             close_list: None,
             quit_after_save: false,
+            session: SessionState::default(),
+            watch: Default::default(),
             ipc,
             compare: None,
             bin: None,
@@ -199,8 +221,18 @@ impl App {
             cfg_failed: false,
         };
         match start {
-            Start::File(Some(p)) => app.open_path(p),
-            Start::File(None) => {}
+            Start::File(p) => {
+                // Only the window owning the single-instance pipe remembers tabs
+                app.session.on = app.ipc.is_some();
+                if app.session.on && app.cfg.restore_tabs {
+                    app.restore_session();
+                }
+                // Backups the restored tabs do not use
+                app.clean_backups();
+                if let Some(p) = p {
+                    app.open_path(p);
+                }
+            }
             Start::Compare { paths, titles } => {
                 app.open_compare(&paths);
                 if let Some(c) = app.compare.as_mut() {
@@ -227,7 +259,7 @@ impl App {
         match &t.body {
             Body::Big(d) => t.find_all.open_with(d, t.hex_mode),
             Body::Edit(d) => t.find_all.open_with(d, false),
-            Body::Loading(_) => {}
+            Body::Loading(_) | Body::Parked(..) => {}
         }
     }
 
@@ -268,12 +300,14 @@ impl App {
             Ok(mut d) => {
                 let binary = d.looks_binary();
                 d.match_case = self.cfg.match_case;
-                match into {
-                    Some(i) => self.tabs[i].body = Body::Big(d),
-                    None => {
-                        self.add_tab(Body::Big(d), false);
+                let i = match into {
+                    Some(i) => {
+                        self.tabs[i].body = Body::Big(d);
+                        i
                     }
-                }
+                    None => self.add_tab(Body::Big(d), false),
+                };
+                self.tabs[i].refresh_stamp();
                 self.msg = trf!("開檔 {v1} ms", v1 = format!("{:.1}", t.elapsed().as_secs_f64() * 1000.0));
                 if binary && !self.hex_mode() {
                     self.toggle_hex();
@@ -301,11 +335,15 @@ impl App {
                 }
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => Err(io::Error::other("loader stopped")),
             };
-            let (path, started, cursor) = (l.path.clone(), l.started, l.cursor);
+            let (path, started, cursor, restore, snap) = (l.path.clone(), l.started, l.cursor, l.restore, l.snap.clone());
             match r {
                 Ok(loaded) => {
                     let mut d = EdDoc::new(&path, loaded);
                     d.match_case = self.cfg.match_case;
+                    if let Some(s) = &snap {
+                        d.name = s.name.clone();
+                        d.mark_unsaved();
+                    }
                     if cursor > 0 && d.enc.encoding == encoding_rs::UTF_8 {
                         let bom = if d.enc.bom { 3 } else { 0 };
                         d.place_cursor(cursor.saturating_sub(bom));
@@ -313,13 +351,30 @@ impl App {
                     let t = &mut self.tabs[i];
                     t.view = TextView::focused();
                     t.view.follow = 2;
+                    if let Some((c, top)) = restore {
+                        d.place_cursor(c);
+                        t.view.top = TextDoc::line_start(&d, top.min(d.len()));
+                        t.view.follow = 0;
+                    }
                     if i == self.active {
                         self.msg = trf!("開檔 {v1} ms", v1 = format!("{:.1}", started.elapsed().as_secs_f64() * 1000.0));
                         if d.had_errors {
                             self.msg.push_str(tr("（有無法解碼的位元組，已換成 �）"));
                         }
                     }
-                    self.tabs[i].body = Body::Edit(d);
+                    let ver = d.version();
+                    let t = &mut self.tabs[i];
+                    t.body = Body::Edit(d);
+                    t.syn = Default::default();
+                    match snap {
+                        // The original's state when the backup was made: a later change is asked about
+                        Some(s) => {
+                            t.stamp = s.base.map(|(a, b)| watch::Stamp::from_parts(a, b));
+                            t.stale = false;
+                            t.snap = snapshot::Snap::adopt(s.file, ver);
+                        }
+                        None => t.refresh_stamp(),
+                    }
                     i += 1;
                 }
                 Err(e) => {
@@ -436,6 +491,20 @@ impl App {
         }
         let Some(size) = t.text().map(|d| d.len()) else { return };
         let (name, path) = (t.name().to_string(), t.path().to_path_buf());
+        // Big-file tab not reloaded after an outside change: its file no longer matches, only Save As
+        let save_as = if t.stale && !save_as && !t.untitled {
+            let q = trf!(
+                "「{name}」已被其他程式修改，而這個分頁沒有重新載入。\n\n大檔模式直接讀取原檔，存回原檔會混入其他程式寫入的內容，所以只能另存新檔。\n\n要另存新檔嗎？",
+                name = name
+            );
+            if !ask_yes_no(&q) {
+                self.msg = tr("已取消儲存（只能另存新檔）").into();
+                return;
+            }
+            true
+        } else {
+            save_as
+        };
         // Untitled documents have no file yet: always ask for a path
         let target = if save_as || t.untitled {
             let mut dlg = rfd::FileDialog::new().set_file_name(if t.untitled { format!("{name}.txt") } else { name.clone() });
@@ -450,6 +519,11 @@ impl App {
             None
         };
         let dest = target.clone().unwrap_or_else(|| path.clone());
+        let canon = |p: &std::path::Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+        if self.tabs[self.active].stale && canon(&dest) == canon(&path) {
+            self.msg = tr("無法存回原檔（已被其他程式修改），請選其他檔名").into();
+            return;
+        }
         // Read-only file: ask whether to clear read-only and save
         if crate::core::fsutil::is_readonly(&dest) {
             let name = dest.file_name().map_or_else(|| dest.display().to_string(), |n| n.to_string_lossy().into_owned());
@@ -509,11 +583,11 @@ impl App {
                 if let Some(m) = save_editor(d, &dest, keep_bak) {
                     self.msg = m;
                     if !d.is_dirty() {
-                        t.untitled = false;
+                        t.saved_ok();
                     }
                 }
             }
-            Body::Loading(_) => {}
+            Body::Loading(_) | Body::Parked(..) => {}
         }
     }
 
@@ -593,7 +667,7 @@ impl App {
         let d: &mut dyn TextDoc = match &mut t.body {
             Body::Big(d) => d,
             Body::Edit(d) => d,
-            Body::Loading(_) => return None,
+            Body::Loading(_) | Body::Parked(..) => return None,
         };
         Some((d, &mut t.view))
     }
@@ -1198,6 +1272,7 @@ impl eframe::App for App {
         }
         self.poll_ipc(frame);
         self.poll_loading(&ctx);
+        self.unpark_active();
 
         // Drag-and-drop: files open as tabs; Ctrl+drop of 2 or 3 files compares them
         let dropped: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).collect());
@@ -1287,6 +1362,8 @@ impl eframe::App for App {
             self.shortcuts(&ctx);
             self.wheel_zoom(&ctx);
         }
+        self.watch_files(&ctx);
+        self.unpark_active();
 
         let title = match self.tabs.get(self.active) {
             _ if self.compare.is_some() => format!("{} - BigEdit", self.compare.as_ref().unwrap().title()),
@@ -1300,6 +1377,8 @@ impl eframe::App for App {
         }
 
         self.sync_settings(&ctx);
+        self.sync_snapshots(&ctx);
+        self.sync_session(&ctx);
 
         egui::Panel::top("menu").show(ui, |ui| self.menu(ui));
         if self.show_toolbar {
@@ -1327,14 +1406,14 @@ impl eframe::App for App {
                     action = match &t.body {
                         Body::Big(d) => t.find_all.show(ui, d, t.hex_mode),
                         Body::Edit(d) => t.find_all.show(ui, d, false),
-                        Body::Loading(_) => None,
+                        Body::Loading(_) | Body::Parked(..) => None,
                     };
                 });
             let t = &mut self.tabs[i];
             let d: Option<&mut dyn TextDoc> = match &mut t.body {
                 Body::Big(d) => Some(d),
                 Body::Edit(d) => Some(d),
-                Body::Loading(_) => None,
+                Body::Loading(_) | Body::Parked(..) => None,
             };
             match (action, d) {
                 (Some(findall::Action::Jump { at, len }), Some(d)) => {
@@ -1405,6 +1484,8 @@ impl eframe::App for App {
 
     fn on_exit(&mut self) {
         self.write_settings();
+        self.flush_snapshots();
+        self.flush_session();
     }
 }
 
@@ -1429,8 +1510,8 @@ fn start_loading(path: PathBuf, cursor: u64) -> Loading {
     std::thread::spawn(move || {
         let _ = tx.send(crate::core::rope_doc::load(&p));
     });
-    let name = path.file_name().map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned());
-    Loading { path, name, rx, started: Instant::now(), cursor }
+    let name = tabs::file_name(&path);
+    Loading { path, name, rx, started: Instant::now(), cursor, restore: None, snap: None }
 }
 
 /// Save an editor document in its encoding; asks about lossy content first. Returns the status message (None: cancelled)

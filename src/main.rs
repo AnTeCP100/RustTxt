@@ -110,7 +110,8 @@ fn shell_cmd(args: &[String]) -> Option<()> {
 fn open_gui(file: Option<PathBuf>) -> io::Result<()> {
     let start = gui::Start::File(file.clone());
     if !settings::Settings::load().single_instance {
-        return gui::run(start);
+        // Still claim the pipe: its owner is the first window, which remembers tabs
+        return gui::run_with(start, ipc::serve());
     }
     let paths: Vec<PathBuf> = file.into_iter().collect();
     if ipc::send(&paths) {
@@ -163,6 +164,7 @@ fn main() {
             }
         },
         Some("--bench") if args.len() == 3 => bench::bench(Path::new(&args[2])),
+        Some("--bench-syntax") if args.len() == 3 => bench::bench_syntax(Path::new(&args[2])),
         Some("--version" | "-V") => {
             println!("BigEdit {}", gui::VERSION);
             return;

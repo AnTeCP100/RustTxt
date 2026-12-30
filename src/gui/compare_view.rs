@@ -1633,7 +1633,8 @@ impl Compare {
     /// Merge arrows copy a hunk to the other side. Returns a status message
     fn bands(&mut self, ui: &mut egui::Ui, k: usize, gutter: Rect, c: &Colors) -> Option<String> {
         let painter = ui.painter_at(gutter);
-        painter.rect_filled(gutter, 0.0, ui.visuals().panel_fill);
+        let bg = if ui.visuals().dark_mode { Color32::from_rgb(0x26, 0x30, 0x3c) } else { Color32::from_rgb(0xdf, 0xe9, 0xf5) };
+        painter.rect_filled(gutter, 0.0, bg);
         let cur = self.current();
         let click = ui
             .interact(gutter, ui.scope_id().with(("cmp_bands", k)), Sense::click())
@@ -1648,8 +1649,12 @@ impl Compare {
         let mut visible = Vec::new();
         let line_h = [lp.view.line_h, rp.view.line_h];
         let size = |s: usize| line_h[s].clamp(12.0, 16.0);
-        // Arrow y on side s: the first line of the hunk; a hunk starting above the view keeps its arrow at the top edge
+        // Arrow y on side s: the first line of the hunk; a hunk starting above the view keeps its arrow at the top edge.
+        // An empty side uses its insertion marker
         let arrow_y = |s: usize, top: f32, bottom: f32| {
+            if bottom <= top {
+                return top;
+            }
             let (lh, sz) = (line_h[s], size(s));
             (top + lh / 2.0).max((gutter.top() + sz / 2.0).min(bottom.max(top + lh) - sz / 2.0))
         };
@@ -1668,7 +1673,8 @@ impl Compare {
             let current = cur == Some((k, i));
             let stroke = if current { Stroke::new(2.0, c.current) } else { Stroke::new(1.0, c.mark(h.kind)) };
             // One line joining the two arrows; without an arrow the line reaches the pane edge
-            let ys = [arrow_y(0, l0, l1), arrow_y(1, r0, r1)];
+            // A side without an arrow joins at the hunk's top edge
+            let ys = [if writable[1] { arrow_y(0, l0, l1) } else { l0 }, if writable[0] { arrow_y(1, r0, r1) } else { r0 }];
             let a = pos2(if writable[1] { gutter.left() + (ARROW_W + size(0)) / 2.0 } else { gutter.left() }, ys[0]);
             let b = pos2(if writable[0] { gutter.right() - (ARROW_W + size(1)) / 2.0 } else { gutter.right() }, ys[1]);
             painter.line_segment([a, b], stroke);
@@ -1694,7 +1700,7 @@ impl Compare {
                 let resp = ui
                     .interact(r, ui.scope_id().with(("cmp_merge", k, i, from)), Sense::click())
                     .on_hover_text(if from == 0 { tr("複製到右邊") } else { tr("複製到左邊") });
-                let bg = if resp.hovered() { c.mark(kind) } else { ui.visuals().panel_fill };
+                let bg = if resp.hovered() { c.mark(kind) } else { bg };
                 let fg = if resp.hovered() { Color32::WHITE } else { c.mark(kind) };
                 painter.rect(r, 3.0, bg, Stroke::new(1.0, c.mark(kind)), egui::StrokeKind::Inside);
                 let icon = if from == 0 { super::icons::ARROW_FAT_RIGHT } else { super::icons::ARROW_FAT_LEFT };

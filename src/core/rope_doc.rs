@@ -212,6 +212,8 @@ pub struct EdDoc {
     /// Top undo group id at the last save (0 = nothing)
     saved_group: u64,
     version: u64,
+    /// Lowest byte offset changed since the last take_changed_from (u64::MAX = none)
+    changed_from: u64,
 }
 
 impl EdDoc {
@@ -238,7 +240,19 @@ impl EdDoc {
             next_group: 0,
             saved_group: 0,
             version: 0,
+            changed_from: u64::MAX,
         }
+    }
+
+    /// The text (cloning is O(1): background syntax highlighting)
+    pub fn rope(&self) -> &Rope {
+        &self.rope
+    }
+
+    /// Lowest byte offset changed since the last call, if any
+    pub fn take_changed_from(&mut self) -> Option<u64> {
+        let c = std::mem::replace(&mut self.changed_from, u64::MAX);
+        (c != u64::MAX).then_some(c)
     }
 
     /// Empty untitled document
@@ -251,6 +265,11 @@ impl EdDoc {
     /// Snapshot for a background find-all
     pub fn snapshot(&self) -> RopeText {
         RopeText { rope: self.rope.clone(), version: self.version }
+    }
+
+    /// Treat the text as differing from the file until the next save (restored snapshot)
+    pub fn mark_unsaved(&mut self) {
+        self.saved_group = u64::MAX;
     }
 
     pub fn is_dirty(&self) -> bool {
@@ -303,6 +322,7 @@ impl EdDoc {
             self.rope.insert(ca, ins);
         }
         self.version += 1;
+        self.changed_from = self.changed_from.min(self.rope.char_to_byte(ca) as u64);
         let g = self.undo.last_mut().expect("begin() before replace()");
         // Typing: extend the previous insert instead of storing one edit per key
         if let Some(l) = g.edits.last_mut() {
@@ -331,6 +351,7 @@ impl EdDoc {
             self.rope.insert(ca, ins);
         }
         self.version += 1;
+        self.changed_from = self.changed_from.min(self.rope.char_to_byte(ca) as u64);
     }
 
     // ---------- search helpers ----------

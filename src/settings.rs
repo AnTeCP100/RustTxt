@@ -38,6 +38,10 @@ pub struct Settings {
     pub lang: String,
     /// Files below this size (MB) open in the editor engine, larger ones in the big-file engine
     pub editor_max_mb: u32,
+    /// Reopen the last tabs at start-up (first window only)
+    pub restore_tabs: bool,
+    /// Also keep unsaved editor documents and untitled tabs (snapshots)
+    pub restore_unsaved: bool,
     /// Keys this version does not know, written back unchanged
     other: Vec<(String, String)>,
 }
@@ -64,6 +68,8 @@ impl Default for Settings {
             single_instance: true,
             lang: "auto".into(),
             editor_max_mb: 100,
+            restore_tabs: true,
+            restore_unsaved: true,
             other: Vec::new(),
         }
     }
@@ -99,7 +105,7 @@ impl Settings {
 
     pub fn parse(s: &str) -> Self {
         let mut st = Settings::default();
-        for line in s.lines() {
+        for line in s.trim_start_matches('\u{feff}').lines() {
             let line = line.trim();
             if line.is_empty() || line.starts_with(';') || line.starts_with('#') {
                 continue;
@@ -135,6 +141,8 @@ impl Settings {
                 "cmp_widths2" => st.cmp_widths2 = parse_widths(v, 2),
                 "cmp_widths3" => st.cmp_widths3 = parse_widths(v, 3),
                 "single_instance" => set_bool(&mut st.single_instance, v),
+                "restore_tabs" => set_bool(&mut st.restore_tabs, v),
+                "restore_unsaved" => set_bool(&mut st.restore_unsaved, v),
                 "lang" => st.lang = v.to_string(),
                 "editor_max_mb" => {
                     if let Some(x) = v.parse::<u32>().ok().filter(|x| (1..=MAX_EDITOR_MB).contains(x)) {
@@ -174,6 +182,8 @@ impl Settings {
         kv("single_instance", self.single_instance.to_string());
         kv("lang", self.lang.clone());
         kv("editor_max_mb", self.editor_max_mb.to_string());
+        kv("restore_tabs", self.restore_tabs.to_string());
+        kv("restore_unsaved", self.restore_unsaved.to_string());
         for (k, w) in [("cmp_widths2", &self.cmp_widths2), ("cmp_widths3", &self.cmp_widths3)] {
             if !w.is_empty() {
                 kv(k, w.iter().map(|x| format!("{x:.3}")).collect::<Vec<_>>().join(","));
@@ -222,6 +232,8 @@ mod tests {
         s.single_instance = false;
         s.lang = "en-US".into();
         s.editor_max_mb = 250;
+        s.restore_tabs = false;
+        s.restore_unsaved = false;
         s.cmp_widths3 = vec![0.25, 0.5, 0.25];
         s.window = Some([10.0, 20.0, 800.0, 600.0]);
         s.other.push(("future_key".into(), "abc".into()));
@@ -241,5 +253,6 @@ mod tests {
         assert!(s.cmp_widths2.is_empty());
         assert!(s.other.is_empty());
         assert_eq!(Settings::parse(""), d);
+        assert!(!Settings::parse("\u{feff}single_instance = false").single_instance);
     }
 }

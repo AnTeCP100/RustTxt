@@ -12,6 +12,19 @@ pub(super) enum Body {
     Edit(EdDoc),
     /// Editor document being read in the background
     Loading(Loading),
+    /// Remembered big-file tab not opened yet (opened when shown): saved state, file name
+    Parked(SavedTab, String),
+}
+
+impl Body {
+    pub fn parked(s: SavedTab) -> Body {
+        let name = file_name(&s.path);
+        Body::Parked(s, name)
+    }
+}
+
+pub(super) fn file_name(p: &std::path::Path) -> String {
+    p.file_name().map_or_else(|| p.display().to_string(), |n| n.to_string_lossy().into_owned())
 }
 
 pub(super) struct Loading {
@@ -21,6 +34,10 @@ pub(super) struct Loading {
     pub started: Instant,
     /// Byte offset to put the cursor at (engine switch); applied for UTF-8 only
     pub cursor: u64,
+    /// Remembered (cursor, top) in editor offsets (session restore)
+    pub restore: Option<(u64, u64)>,
+    /// Loading a backup of an unsaved document (session restore)
+    pub snap: Option<session::SnapInfo>,
 }
 
 /// One open document and its view state
@@ -47,6 +64,20 @@ pub(super) struct Tab {
     pub untitled: bool,
     /// Quitting: unsaved changes may be dropped (unchecked in the close list)
     pub discard: bool,
+    /// File time and size when last opened or saved (external change detection)
+    pub stamp: Option<watch::Stamp>,
+    /// File was deleted by another program and kept open: counts as unsaved
+    pub missing: bool,
+    /// Syntax highlighting (editor engine only)
+    pub syn: ed_syntax::TabSyntax,
+    /// Highlighting turned on / off for this tab (files above ed_syntax::AUTO_MAX)
+    pub syn_on: Option<bool>,
+    /// Parked by "release file": stays closed until the tab is clicked or shown again
+    pub released: bool,
+    /// Big-file tab whose file changed outside and was not reloaded: saving to it is blocked
+    pub stale: bool,
+    /// Backup of unsaved editor text (kept across restarts)
+    pub snap: snapshot::Snap,
 }
 
 impl Tab {
@@ -65,7 +96,40 @@ impl Tab {
             switch_after_save: None,
             untitled,
             discard: false,
+            stamp: None,
+            missing: false,
+            syn: Default::default(),
+            syn_on: None,
+            released: false,
+            stale: false,
+            snap: Default::default(),
         }
+    }
+
+    /// Editor text size, if this tab uses the editor engine
+    pub fn editor_len(&self) -> Option<u64> {
+        match &self.body {
+            Body::Edit(d) => Some(TextDoc::len(d)),
+            _ => None,
+        }
+    }
+
+    /// Highlighting should be on: editor tab within the size limits, global switch or this tab's choice
+    pub fn syntax_wanted(&self, global: bool) -> bool {
+        self.editor_len().is_some_and(|len| len <= ed_syntax::HARD_MAX && self.syn_on.unwrap_or(global && len <= ed_syntax::AUTO_MAX))
+    }
+
+    /// Remember the file's current time and size (after opening, saving, reloading); the tab matches its file again
+    pub fn refresh_stamp(&mut self) {
+        self.stale = false;
+        self.stamp = if self.untitled { None } else { watch::Stamp::of(self.path()) };
+    }
+
+    /// A save succeeded: the tab now matches its file
+    pub fn saved_ok(&mut self) {
+        self.untitled = false;
+        self.missing = false;
+        self.refresh_stamp();
     }
 
     pub fn name(&self) -> &str {
@@ -73,6 +137,7 @@ impl Tab {
             Body::Big(d) => &d.name,
             Body::Edit(d) => &d.name,
             Body::Loading(l) => &l.name,
+            Body::Parked(_, n) => n,
         }
     }
 
@@ -81,6 +146,7 @@ impl Tab {
             Body::Big(d) => &d.path,
             Body::Edit(d) => &d.path,
             Body::Loading(l) => &l.path,
+            Body::Parked(s, _) => &s.path,
         }
     }
 
@@ -104,19 +170,24 @@ impl Tab {
         match &self.body {
             Body::Big(d) => Some(d),
             Body::Edit(d) => Some(d),
-            Body::Loading(_) => None,
+            Body::Loading(_) | Body::Parked(..) => None,
         }
     }
 
     pub fn is_editor(&self) -> bool {
-        !matches!(self.body, Body::Big(_))
+        matches!(self.body, Body::Edit(_) | Body::Loading(_))
     }
 
     pub fn is_dirty(&self) -> bool {
+        self.missing || self.body_dirty()
+    }
+
+    /// The document itself has edits
+    pub fn body_dirty(&self) -> bool {
         match &self.body {
             Body::Big(d) => d.buf.is_dirty(),
             Body::Edit(d) => d.is_dirty(),
-            Body::Loading(_) => false,
+            Body::Loading(_) | Body::Parked(..) => false,
         }
     }
 
@@ -125,6 +196,9 @@ impl Tab {
         if let Some(j) = &self.saving {
             return trf!("{name}  儲存 {v2}%", name = self.name(), v2 = format!("{:.0}", j.progress() * 100.0));
         }
+        if self.missing {
+            return trf!("{name}（已刪除）", name = self.name());
+        }
         match &self.body {
             Body::Big(d) => match d.buf.index_progress() {
                 Some(p) => format!("{}  {:.0}%", d.name, p * 100.0),
@@ -132,11 +206,17 @@ impl Tab {
             },
             Body::Edit(d) => d.name.clone(),
             Body::Loading(l) => trf!("{name}  載入中…", name = l.name),
+            Body::Parked(_, n) => n.clone(),
         }
     }
 
     fn tip(&self) -> String {
-        if self.untitled { tr("新文件（尚未存檔）").into() } else { self.path().display().to_string() }
+        match &self.body {
+            _ if self.untitled => tr("新文件（尚未存檔）").into(),
+            Body::Parked(s, _) if self.released => trf!("{path}\n（已釋放檔案，點一下重新開啟）", path = s.path.display()),
+            Body::Parked(s, _) => trf!("{path}\n（大檔模式，點一下開啟）", path = s.path.display()),
+            _ => self.path().display().to_string(),
+        }
     }
 }
 /// Where the tab bar is drawn
@@ -184,6 +264,8 @@ enum TabAction {
     Reveal(usize),
     /// Reopen with the other engine (editor <-> big file)
     Switch(usize),
+    /// Close the big file's mapping, keep the tab
+    Release(usize),
     Move(usize, usize),
 }
 
@@ -209,6 +291,7 @@ impl App {
     pub(super) fn activate(&mut self, i: usize) {
         if i < self.tabs.len() {
             self.active = i;
+            self.tabs[i].released = false;
             self.focus_editor();
         }
     }
@@ -280,6 +363,7 @@ impl App {
         }
         // Dropping the tab stops its find-all and releases its mmap
         self.tabs[i].find_all.stop();
+        self.tabs[i].snap.discard();
         self.tabs.remove(i);
         if self.active > i || self.active >= self.tabs.len() {
             self.active = self.active.saturating_sub(1);
@@ -289,7 +373,9 @@ impl App {
 
     /// Quit requested: true if it may close now, otherwise the checklist or a wait for saves is set up
     pub(super) fn request_quit(&mut self) -> bool {
-        let dirty: Vec<u64> = self.tabs.iter().filter(|t| t.is_dirty() && !t.discard).map(|t| t.id).collect();
+        // Backed-up editor documents close without asking; a failed backup lists the tab
+        self.save_snapshots_now();
+        let dirty: Vec<u64> = self.tabs.iter().filter(|t| self.blocks_quit(t)).map(|t| t.id).collect();
         if !dirty.is_empty() {
             self.close_list = Some(CloseList { items: dirty.into_iter().map(|id| (id, true)).collect(), quit: true, also: Vec::new() });
             return false;
@@ -308,7 +394,7 @@ impl App {
             return;
         }
         self.quit_after_save = false;
-        if self.tabs.iter().any(|t| t.is_dirty() && !t.discard) {
+        if self.tabs.iter().any(|t| self.blocks_quit(t)) {
             for t in &mut self.tabs {
                 t.discard = false;
             }
@@ -323,23 +409,27 @@ impl App {
     pub(super) fn close_list_dialog(&mut self, ctx: &egui::Context) {
         let Some(mut list) = self.close_list.take() else { return };
         let (mut save, mut discard, mut cancel) = (false, false, false);
-        let resp = egui::Modal::new(egui::Id::unique("close_list")).show(ctx, |ui| {
-            ui.set_width(420.0);
-            ui.heading(tr("尚未儲存"));
-            ui.label(tr("以下檔案有未儲存的修改，勾選要儲存的檔案："));
-            ui.add_space(6.0);
-            egui::ScrollArea::vertical().max_height(300.0).show(ui, |ui| {
-                for (id, on) in &mut list.items {
-                    if let Some(t) = self.tabs.iter().find(|t| t.id == *id) {
-                        ui.checkbox(on, t.name()).on_hover_text(t.tip());
+        let frame = widgets::dialog_frame(&ctx.global_style());
+        let resp = egui::Modal::new(egui::Id::unique("close_list")).frame(frame).show(ctx, |ui| {
+            ui.set_width(440.0);
+            let warn = ui.visuals().warn_fg_color;
+            widgets::dialog_header(ui, icons::WARNING_CIRCLE, warn, tr("尚未儲存"), tr("以下檔案有未儲存的修改，勾選要儲存的檔案："));
+            ui.add_space(10.0);
+            egui::Frame::group(ui.style()).corner_radius(6).inner_margin(egui::Margin::symmetric(10, 8)).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 6.0;
+                    for (id, on) in &mut list.items {
+                        if let Some(t) = self.tabs.iter().find(|t| t.id == *id) {
+                            ui.checkbox(on, t.name()).on_hover_text(t.tip());
+                        }
                     }
-                }
+                });
             });
-            ui.add_space(8.0);
-            ui.horizontal(|ui| {
-                save = ui.button(tr("儲存勾選的檔案")).clicked();
-                discard = ui.button(tr("全部不儲存")).clicked();
-                cancel = ui.button(tr("取消")).clicked();
+            widgets::dialog_buttons(ui, |ui| {
+                cancel = widgets::dialog_button(ui, tr("取消"), false).clicked();
+                discard = widgets::dialog_button(ui, tr("全部不儲存"), false).clicked();
+                save = widgets::dialog_button(ui, tr("儲存勾選的檔案"), true).clicked();
             });
         });
         if cancel || resp.should_close() {
@@ -381,7 +471,7 @@ impl App {
             if self.tabs.iter().any(|t| t.saving.is_some()) {
                 self.quit_after_save = true;
                 self.msg = tr("儲存完成後關閉…").into();
-            } else if self.tabs.iter().all(|t| !t.is_dirty() || t.discard) {
+            } else if !self.tabs.iter().any(|t| self.blocks_quit(t)) {
                 self.allow_close = true;
                 ctx.send_viewport_cmd(ViewportCommand::Close);
             } else {
@@ -445,6 +535,8 @@ impl App {
                 let untitled = t.untitled;
                 let editor = t.is_editor();
                 let loading = matches!(t.body, Body::Loading(_));
+                let big = matches!(t.body, Body::Big(_));
+                let releasable = big && !t.is_dirty() && t.saving.is_none();
                 resp.on_hover_text(tip).context_menu(|ui| {
                     if ui.button(tr("關閉")).clicked() {
                         action = Some(TabAction::Close(i));
@@ -467,6 +559,17 @@ impl App {
                     let to = if editor { tr("改用大檔模式開啟") } else { tr("改用編輯器模式開啟") };
                     if ui.add_enabled(!untitled && !loading, egui::Button::new(to)).clicked() {
                         action = Some(TabAction::Switch(i));
+                    }
+                    if big {
+                        let tip = if releasable {
+                            tr("關閉檔案讓其他程式可以覆寫，分頁保留，點一下分頁重新開啟")
+                        } else {
+                            tr("有未儲存的修改，無法釋放")
+                        };
+                        let r = ui.add_enabled(releasable, egui::Button::new(tr("釋放檔案")));
+                        if r.on_hover_text(tip).on_disabled_hover_text(tip).clicked() {
+                            action = Some(TabAction::Release(i));
+                        }
                     }
                 });
             }
@@ -511,6 +614,7 @@ impl App {
                 let big = self.tabs[i].is_editor();
                 self.switch_engine(i, big, false);
             }
+            TabAction::Release(i) => self.release(i),
             TabAction::Move(i, j) => {
                 let active_id = self.cur().map(|t| t.id);
                 let t = self.tabs.remove(i);

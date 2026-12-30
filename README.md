@@ -8,8 +8,10 @@ BigEdit 是用 Rust 寫的 Windows 文字編輯器，可以開啟、搜尋、編
 - **兩種介面**：圖形介面（egui）與終端機介面（crossterm）。
 - **比對 / 合併**：雙欄或三欄比對、直接貼上文字比對、三方合併、語法上色，可直接當 SVN 的 diff / merge 工具。
 - **二進位比對**：兩個檔案以十六進位並排，逐位元組比較，數 GB 的檔案也能比對。
+- **多分頁**：一般檔案用編輯器模式（CR / LF / CRLF、語法上色），大檔用大檔模式；記住上次開啟的分頁，偵測外部修改。
+- **介面語言**：繁體中文、英文。
 
-目前版本：2.3（見 [CHANGELOG.md](CHANGELOG.md)）。
+目前版本：2.4（見 [CHANGELOG.md](CHANGELOG.md)）。
 
 ![比對模式](docs/images/compare.png)
 

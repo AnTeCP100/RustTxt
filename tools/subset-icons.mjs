@@ -12,6 +12,7 @@ import path from "node:path";
 
 const ICONS = [
   // normal mode
+  "file-plus",
   "folder-open",
   "floppy-disk",
   "arrow-counter-clockwise",
@@ -22,6 +23,9 @@ const ICONS = [
   "binary",
   "highlighter",
   "git-diff",
+  "palette",
+  // dialogs
+  "warning-circle",
   // compare mode
   "arrow-up",
   "arrow-down",

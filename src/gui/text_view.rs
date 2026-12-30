@@ -332,7 +332,13 @@ impl TextView {
         let col_x = |col: usize| text_rect.left() + (col as f32 - self.col_off as f32) * char_w;
         let row_rect = |y: f32| Rect::from_min_size(pos2(text_rect.left(), y), vec2(text_rect.width(), line_h));
 
-        painter.rect_filled(gutter_rect, 0.0, visuals.faint_bg_color);
+        // Gutter: light gray with a divider so line numbers stand apart from the text
+        let gutter_bg = if visuals.dark_mode { Color32::from_gray(40) } else { Color32::from_gray(238) };
+        painter.rect_filled(gutter_rect, 0.0, gutter_bg);
+        if num_w > 0.0 {
+            let x = gutter_rect.right() - 0.5;
+            painter.line_segment([pos2(x, rect.top()), pos2(x, rect.bottom())], Stroke::new(1.0, visuals.widgets.noninteractive.bg_stroke.color));
+        }
         painter.rect_filled(
             Rect::from_min_max(rect.left_top(), pos2(rect.left() + SEL_STRIP_W, rect.bottom())),
             0.0,
@@ -486,15 +492,31 @@ impl App {
             painter.text(rect.center(), Align2::CENTER_CENTER, tr("拖放檔案到這裡，或按 Ctrl+O 開啟"), FontId::proportional(18.0), ui.visuals().weak_text_color());
             return;
         };
-        let opts = |needle| ViewOpts { font_size: self.font_size, needle, decor: None, line_numbers: true, max_top: None };
+        let opts = |needle, decor| ViewOpts { font_size: self.font_size, needle, decor, line_numbers: true, max_top: None };
+        let wanted = t.syntax_wanted(self.cmp_syntax);
         let out = match &mut t.body {
             Body::Big(d) => {
                 let needle = if self.highlight { search_needle(d) } else { None };
-                t.view.show(ui, d, &opts(needle.as_ref()))
+                t.view.show(ui, d, &opts(needle.as_ref(), None))
             }
             Body::Edit(d) => {
                 let needle = if self.highlight { search_needle(d) } else { None };
-                t.view.show(ui, d, &opts(needle.as_ref()))
+                super::ed_syntax::update(&mut t.syn, wanted, d, ui.visuals().dark_mode);
+                if let super::ed_syntax::TabSyntax::On(s) = &mut t.syn {
+                    if let Some(left) = s.pump() {
+                        ui.ctx().request_repaint_after(left);
+                    }
+                    // Visible lines of the last frame; lines the background thread has not reached follow later
+                    let top = t.view.top_line(d).unwrap_or(0);
+                    if !s.prepare(d.rope(), top..top + t.view.rows as u64 + 2) {
+                        ui.ctx().request_repaint_after(Duration::from_millis(30));
+                    }
+                }
+                let decor = match &t.syn {
+                    super::ed_syntax::TabSyntax::On(s) => Some(s.as_ref() as &dyn Decor),
+                    _ => None,
+                };
+                t.view.show(ui, d, &opts(needle.as_ref(), decor))
             }
             Body::Loading(l) => {
                 let rect = ui.available_rect_before_wrap();
@@ -502,6 +524,25 @@ impl App {
                 let painter = ui.painter_at(rect);
                 painter.rect_filled(rect, 0.0, ui.visuals().extreme_bg_color);
                 painter.text(rect.center(), Align2::CENTER_CENTER, trf!("載入中… {name}", name = l.name), FontId::proportional(18.0), ui.visuals().weak_text_color());
+                return;
+            }
+            // Released: click to reopen
+            Body::Parked(_, name) if t.released => {
+                let rect = ui.available_rect_before_wrap();
+                let resp = ui.allocate_rect(rect, Sense::click());
+                let painter = ui.painter_at(rect);
+                painter.rect_filled(rect, 0.0, ui.visuals().extreme_bg_color);
+                let text = trf!("已釋放「{name}」\n點一下重新開啟", name = name);
+                painter.text(rect.center(), Align2::CENTER_CENTER, text, FontId::proportional(18.0), ui.visuals().weak_text_color());
+                if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                    t.released = false;
+                    ui.ctx().request_repaint();
+                }
+                return;
+            }
+            // Activated this frame: opened at the start of the next one
+            Body::Parked(..) => {
+                ui.ctx().request_repaint();
                 return;
             }
         };

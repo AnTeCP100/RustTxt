@@ -289,6 +289,9 @@ impl App {
         }
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 2.0;
+            if tool_button(ui, icons::FILE_PLUS, tr("新文件 (Ctrl+N)"), true, false).clicked() {
+                self.new_tab();
+            }
             if tool_button(ui, icons::FOLDER_OPEN, tr("開啟 (Ctrl+O)"), true, false).clicked() {
                 self.open_dialog();
             }
@@ -331,6 +334,46 @@ impl App {
             if tool_button(ui, icons::HIGHLIGHTER, tr("標亮搜尋字串"), true, self.highlight).clicked() {
                 self.highlight = !self.highlight;
             }
+            self.syntax_button(ui);
         });
+    }
+
+    /// Syntax highlighting of the active editor tab. Small files follow the shared switch (also used by
+    /// compare mode); files above AUTO_MAX are turned on per tab; files above HARD_MAX never
+    fn syntax_button(&mut self, ui: &mut egui::Ui) {
+        use super::ed_syntax::{TabSyntax, AUTO_MAX, HARD_MAX};
+        let global = self.cmp_syntax;
+        let Some(t) = self.tabs.get(self.active) else {
+            tool_button(ui, icons::PALETTE, tr("語法上色"), false, false);
+            return;
+        };
+        let on = t.syntax_wanted(global);
+        let (enabled, tip) = match t.editor_len() {
+            None if matches!(t.body, Body::Big(_) | Body::Parked(..)) => (false, tr("語法上色：大檔模式不支援").to_string()),
+            None => (false, tr("語法上色").to_string()),
+            Some(len) if len > HARD_MAX => (false, tr("語法上色：檔案超過 10 MB，不支援").to_string()),
+            Some(len) => {
+                let mut tip = if len > AUTO_MAX {
+                    tr("語法上色（只套用到這個分頁）：檔案超過 5 MB，預設不上色").to_string()
+                } else {
+                    tr("語法上色（依副檔名，與比對模式共用設定）").to_string()
+                };
+                match &t.syn {
+                    TabSyntax::On(s) => tip.push_str(&trf!("\n語言：{lang}", lang = s.lang())),
+                    TabSyntax::NoLang(_) => tip.push_str(tr("\n這個檔案類型沒有對應的語法")),
+                    TabSyntax::Off => {}
+                }
+                (true, tip)
+            }
+        };
+        if tool_button(ui, icons::PALETTE, &tip, enabled, on).clicked() {
+            let per_tab = t.syn_on.is_some() || t.editor_len().is_some_and(|len| len > AUTO_MAX);
+            if per_tab {
+                let i = self.active;
+                self.tabs[i].syn_on = Some(!on);
+            } else {
+                self.cmp_syntax = !self.cmp_syntax;
+            }
+        }
     }
 }

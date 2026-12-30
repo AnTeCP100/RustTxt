@@ -14,20 +14,20 @@ impl App {
         let mut choice = None; // Some(true) = save, Some(false) = don't save
         let mut cancel = false;
         let name = self.tabs[i].name().to_string();
-        let resp = egui::Modal::new(egui::Id::unique("confirm")).show(ctx, |ui| {
-            ui.set_width(320.0);
-            ui.heading(tr("尚未儲存"));
-            ui.label(trf!("「{name}」有未儲存的修改，要先儲存嗎？", name = name));
-            ui.add_space(8.0);
-            ui.horizontal(|ui| {
-                if ui.button(tr("儲存")).clicked() {
-                    choice = Some(true);
+        let frame = widgets::dialog_frame(&ctx.global_style());
+        let resp = egui::Modal::new(egui::Id::unique("confirm")).frame(frame).show(ctx, |ui| {
+            ui.set_width(380.0);
+            let warn = ui.visuals().warn_fg_color;
+            widgets::dialog_header(ui, icons::WARNING_CIRCLE, warn, tr("尚未儲存"), &trf!("「{name}」有未儲存的修改，要先儲存嗎？", name = name));
+            widgets::dialog_buttons(ui, |ui| {
+                if widgets::dialog_button(ui, tr("取消"), false).clicked() {
+                    cancel = true;
                 }
-                if ui.button(tr("不儲存")).clicked() {
+                if widgets::dialog_button(ui, tr("不儲存"), false).clicked() {
                     choice = Some(false);
                 }
-                if ui.button(tr("取消")).clicked() {
-                    cancel = true;
+                if widgets::dialog_button(ui, tr("儲存"), true).clicked() {
+                    choice = Some(true);
                 }
             });
         });
@@ -102,7 +102,7 @@ impl App {
         }
         match res.map_err(|f| f.msg) {
             Ok(m) => {
-                t.untitled = false;
+                t.saved_ok();
                 self.msg = m;
                 if t.save_stopped_search || stopped {
                     self.msg.push_str(tr("（已停止進行中的搜尋全部）"));
@@ -128,7 +128,8 @@ impl App {
     }
 
     pub(super) fn settings_dialog(&mut self, ctx: &egui::Context) {
-        let Some((mut shell_on, mut single, mut lang, mut editor_mb)) = self.settings_dlg.clone() else { return };
+        let Some(mut dlg) = self.settings_dlg.clone() else { return };
+        let SettingsDlg { shell: shell_on, single, lang, editor_mb, restore_tabs, restore_unsaved } = &mut dlg;
         let (mut save, mut cancel) = (false, false);
         let resp = egui::Modal::new(egui::Id::unique("settings")).show(ctx, |ui| {
             ui.set_width(520.0);
@@ -140,25 +141,32 @@ impl App {
                     Some(l) => crate::i18n::Lang::ALL.iter().find(|(x, _)| *x == l).map_or("", |(_, n)| *n),
                     None => tr("自動（依 Windows 語言）"),
                 };
-                egui::ComboBox::from_id_salt("lang").width(220.0).selected_text(name(&lang)).show_ui(ui, |ui| {
-                    ui.selectable_value(&mut lang, "auto".to_string(), tr("自動（依 Windows 語言）"));
+                egui::ComboBox::from_id_salt("lang").width(220.0).selected_text(name(lang)).show_ui(ui, |ui| {
+                    ui.selectable_value(lang, "auto".to_string(), tr("自動（依 Windows 語言）"));
                     for (l, n) in crate::i18n::Lang::ALL {
-                        ui.selectable_value(&mut lang, l.code().to_string(), n);
+                        ui.selectable_value(lang, l.code().to_string(), n);
                     }
                 });
                 ui.end_row();
                 ui.label(tr("開檔方式"));
-                ui.checkbox(&mut single, tr("使用已開啟的視窗")).on_hover_text(tr("從檔案總管或其他程式開檔時，加到目前視窗的新分頁。比對與合併（SVN）一律另開視窗。"));
+                ui.checkbox(single, tr("使用已開啟的視窗")).on_hover_text(tr("從檔案總管或其他程式開檔時，加到目前視窗的新分頁。比對與合併（SVN）一律另開視窗。"));
+                ui.end_row();
+                ui.label(tr("啟動時"));
+                ui.checkbox(restore_tabs, tr("還原上次開啟的分頁")).on_hover_text(tr("記住分頁的順序、游標與捲動位置。大檔模式的分頁點到才會開啟。同時開多個視窗時，只有第一個視窗會記住。"));
+                ui.end_row();
+                ui.label("");
+                ui.add_enabled(*restore_tabs, egui::Checkbox::new(restore_unsaved, tr("連同未儲存的修改和新文件")))
+                    .on_hover_text(tr("編輯器模式的未儲存修改和新文件，停止打字幾秒後備份，關閉視窗時不再詢問，下次開啟時還原。大檔模式的修改不會備份，關閉視窗時仍會詢問。"));
                 ui.end_row();
             });
             settings_section(ui, tr("開檔"), |ui| {
                 ui.label(tr("編輯器模式上限"));
-                ui.add(egui::DragValue::new(&mut editor_mb).range(1..=crate::settings::MAX_EDITOR_MB).suffix(" MB")).on_hover_text(tr("小於這個大小用編輯器模式（CR / LF / CRLF 都算換行）；更大的檔案和二進位檔用大檔模式，任何大小都能立即開啟。只影響之後開啟的檔案。"));
+                ui.add(egui::DragValue::new(editor_mb).range(1..=crate::settings::MAX_EDITOR_MB).suffix(" MB")).on_hover_text(tr("小於這個大小用編輯器模式（CR / LF / CRLF 都算換行）；更大的檔案和二進位檔用大檔模式，任何大小都能立即開啟。只影響之後開啟的檔案。"));
                 ui.end_row();
             });
             settings_section(ui, tr("檔案總管"), |ui| {
                 ui.label(tr("右鍵選單"));
-                ui.checkbox(&mut shell_on, tr("加入檔案總管右鍵選單")).on_hover_text(tr("Open with BigEdit、Queue for Comparison、Compare File、Clear Comparison Queue。只影響目前的使用者。"));
+                ui.checkbox(shell_on, tr("加入檔案總管右鍵選單")).on_hover_text(tr("Open with BigEdit、Queue for Comparison、Compare File、Clear Comparison Queue。只影響目前的使用者。"));
                 ui.end_row();
                 ui.label(tr("比對佇列"));
                 ui.vertical(|ui| {
@@ -189,16 +197,18 @@ impl App {
                     save = ui.button(format!("  {}  ", tr("儲存"))).clicked();
                 });
             });
-        });        self.settings_dlg = Some((shell_on, single, lang.clone(), editor_mb));
+        });
         if save {
             // Language applies at once: every label is looked up each frame
-            crate::i18n::set(crate::i18n::resolve(&lang));
-            self.cfg.lang = lang;
-            self.cfg.editor_max_mb = editor_mb;
+            crate::i18n::set(crate::i18n::resolve(&dlg.lang));
+            self.cfg.lang = dlg.lang.clone();
+            self.cfg.editor_max_mb = dlg.editor_mb;
             // Read by each new process at start-up, so it applies to the next file opened
-            self.cfg.single_instance = single;
-            if shell_on != crate::shell::is_registered() {
-                let (res, done) = if shell_on {
+            self.cfg.single_instance = dlg.single;
+            self.cfg.restore_tabs = dlg.restore_tabs;
+            self.cfg.restore_unsaved = dlg.restore_unsaved;
+            if dlg.shell != crate::shell::is_registered() {
+                let (res, done) = if dlg.shell {
                     (crate::shell::register(), tr("已加入右鍵選單"))
                 } else {
                     (crate::shell::unregister(), tr("已移除右鍵選單"))
@@ -209,6 +219,7 @@ impl App {
                 };
             }
         }
+        self.settings_dlg = Some(dlg);
         if save || cancel || resp.should_close() {
             self.settings_dlg = None;
             self.focus_editor();

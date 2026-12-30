@@ -5,6 +5,7 @@
 
 pub const FONT: &[u8] = include_bytes!("../../assets/icons.ttf");
 
+pub const FILE_PLUS: &str = "\u{E236}";
 pub const FOLDER_OPEN: &str = "\u{E256}";
 pub const FLOPPY_DISK: &str = "\u{E248}";
 pub const ARROW_COUNTER_CLOCKWISE: &str = "\u{E038}";
@@ -15,6 +16,8 @@ pub const LIST_NUMBERS: &str = "\u{E2F6}";
 pub const BINARY: &str = "\u{EE60}";
 pub const HIGHLIGHTER: &str = "\u{EC76}";
 pub const GIT_DIFF: &str = "\u{E27C}";
+pub const PALETTE: &str = "\u{E6C8}";
+pub const WARNING_CIRCLE: &str = "\u{E4E2}";
 pub const ARROW_UP: &str = "\u{E08E}";
 pub const ARROW_DOWN: &str = "\u{E03E}";
 pub const CARET_DOUBLE_UP: &str = "\u{E12C}";

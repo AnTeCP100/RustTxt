@@ -205,5 +205,56 @@ fn bench_editor(path: &Path) -> io::Result<()> {
     let el = t.elapsed().as_secs_f64();
     println!("{}{:>10.2} ms   {:.2} GB/s", pad("另存新檔 (UTF-8)", 28), el * 1000.0, size as f64 / el / 1e9);
     std::fs::remove_file(&out)?;
+    bench_syntax(path)
+}
+
+/// Syntax highlighting (syntect) throughput: decides whether big-file mode can highlight
+pub fn bench_syntax(path: &Path) -> io::Result<()> {
+    use std::io::Read;
+    use syntect::highlighting::{HighlightIterator, HighlightState, Highlighter, ThemeSet};
+    use syntect::parsing::{ParseState, ScopeStack, SyntaxSet};
+    println!("---- 語法標色 (syntect) ----");
+    let t = Instant::now();
+    let ss = SyntaxSet::load_defaults_newlines();
+    println!("{}{:>10.2} ms", pad("載入語法定義", 28), t.elapsed().as_secs_f64() * 1000.0);
+    let ext = path.extension().map(|e| e.to_string_lossy().into_owned()).unwrap_or_default();
+    let Some(syn) = ss.find_syntax_by_extension(&ext).filter(|s| s.name != "Plain Text") else {
+        println!("略過：副檔名 .{ext} 沒有對應的語法");
+        return Ok(());
+    };
+    let themes: ThemeSet = syntect::dumps::from_binary(include_bytes!("../assets/themes.themedump"));
+    let hl = Highlighter::new(&themes.themes["light"]);
+    let mut data = Vec::new();
+    std::fs::File::open(path)?.take(32 << 20).read_to_end(&mut data)?;
+    let text = String::from_utf8_lossy(&data);
+    let lines: Vec<&str> = text.split_inclusive('\n').map(|l| if l.len() > 4096 { "\n" } else { l }).collect();
+    let mb = data.len() as f64 / 1e6;
+    // Parse + highlight from the start (exact colors need every line before the view)
+    let run = |from: usize, to: usize, colors: bool| {
+        let mut ps = ParseState::new(syn);
+        let mut hs = HighlightState::new(&hl, ScopeStack::new());
+        for l in &lines[from..to] {
+            let ops = ps.parse_line(l, &ss).unwrap_or_default();
+            if colors {
+                HighlightIterator::new(&mut hs, &ops, l, &hl).for_each(drop);
+            }
+        }
+    };
+    let t = Instant::now();
+    run(0, lines.len(), true);
+    let el = t.elapsed().as_secs_f64();
+    println!("{}{:>10.2} ms   {} ({} 行, {:.1} MB) {:.1} MB/s", pad("解析+標色 從頭", 28), el * 1000.0, syn.name, lines.len(), mb, mb / el);
+    let t = Instant::now();
+    run(0, lines.len(), false);
+    let el = t.elapsed().as_secs_f64();
+    println!("{}{:>10.2} ms   {:.1} MB/s", pad("只解析 從頭", 28), el * 1000.0, mb / el);
+    // Approximate: start fresh some lines above the view (one screen = 60 lines)
+    let mid = lines.len() / 2;
+    for back in [0usize, 200, 1000] {
+        let from = mid.saturating_sub(back);
+        let t = Instant::now();
+        run(from, (mid + 60).min(lines.len()), true);
+        println!("{}{:>10.3} ms", pad(&format!("中間一頁 (往回 {back} 行起算)"), 28), t.elapsed().as_secs_f64() * 1000.0);
+    }
     Ok(())
 }

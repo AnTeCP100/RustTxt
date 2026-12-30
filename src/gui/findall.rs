@@ -334,6 +334,9 @@ impl FindAll {
                 r.request_focus();
             }
             let enter = r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+            if enter {
+                super::widgets::consume_enter(ui);
+            }
             ui.checkbox(&mut self.hex, tr("十六進位")).on_hover_text(tr("以位元組搜尋"));
             ui.add_enabled(!self.hex, egui::Checkbox::new(&mut self.match_case, tr("大小寫需一致")))
                 .on_hover_text(tr("不勾選時英文字母不分大小寫"))
