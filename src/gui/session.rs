@@ -43,6 +43,10 @@ pub(super) struct SnapInfo {
 pub(super) struct Session {
     pub tabs: Vec<SavedTab>,
     pub active: usize,
+    /// Split view: indices of the right pane's tabs
+    pub right: Vec<usize>,
+    /// Split view: index of the tab shown in the pane without focus
+    pub other: Option<usize>,
 }
 
 /// session.ini in the folder of bigedit.ini
@@ -68,13 +72,16 @@ impl Session {
 
     /// Lines: `active = n`, `tab = E|B, hex 0|1, cursor, top, path` and for backed-up documents
     /// `tab = S, cursor, top, backup file, encoding, bom 0|1, base time|-, base size|-, untitled 0|1, name, path`
-    /// (path last: it may contain the separator; empty for untitled documents)
+    /// (path last: it may contain the separator; empty for untitled documents).
+    /// Split view: `right = i,j` (right pane's tabs), `other = n` (shown tab of the pane without focus)
     pub fn parse(s: &str) -> Session {
         let mut out = Session::default();
         for line in s.trim_start_matches('\u{feff}').lines() {
             let Some((k, v)) = line.split_once('=') else { continue };
             match k.trim() {
                 "active" => out.active = v.trim().parse().unwrap_or(0),
+                "right" => out.right = v.split(',').filter_map(|x| x.trim().parse().ok()).collect(),
+                "other" => out.other = v.trim().parse().ok(),
                 "tab" => {
                     if let Some(t) = parse_tab(v.trim_start()) {
                         out.tabs.push(t);
@@ -83,17 +90,38 @@ impl Session {
                 _ => {}
             }
         }
-        out.active = out.active.min(out.tabs.len().saturating_sub(1));
+        let n = out.tabs.len();
+        out.active = out.active.min(n.saturating_sub(1));
+        out.right.retain(|&i| i < n);
+        out.right.dedup();
+        out.other = out.other.filter(|&i| i < n && i != out.active);
         out
     }
 
     pub fn to_text(&self) -> String {
-        let mut s = format!("; BigEdit tabs\nactive = {}\n", self.active);
+        // Tabs that cannot be written are skipped: indices refer to the written ones
+        let ok = |t: &SavedTab| {
+            !t.path.to_string_lossy().contains(['\n', '\r']) && !t.snap.as_ref().is_some_and(|n| n.name.contains(['\n', '\r', '|']))
+        };
+        let mut map = Vec::with_capacity(self.tabs.len());
+        let mut k = 0;
         for t in &self.tabs {
+            map.push(ok(t).then(|| {
+                k += 1;
+                k - 1
+            }));
+        }
+        let at = |i: usize| map.get(i).copied().flatten();
+        let mut s = format!("; BigEdit tabs\nactive = {}\n", at(self.active).unwrap_or(0));
+        let right: Vec<String> = self.right.iter().filter_map(|&i| at(i)).map(|i| i.to_string()).collect();
+        if !right.is_empty() {
+            s.push_str(&format!("right = {}\n", right.join(",")));
+        }
+        if let Some(o) = self.other.and_then(at) {
+            s.push_str(&format!("other = {o}\n"));
+        }
+        for t in self.tabs.iter().filter(|t| ok(t)) {
             let p = t.path.to_string_lossy();
-            if p.contains(['\n', '\r']) || t.snap.as_ref().is_some_and(|n| n.name.contains(['\n', '\r', '|'])) {
-                continue;
-            }
             match &t.snap {
                 Some(n) => {
                     let (time, size) = n.base.map_or(("-".to_string(), "-".to_string()), |(a, b)| (a.to_string(), b.to_string()));
@@ -161,12 +189,18 @@ impl App {
         let limit = u64::from(self.cfg.editor_max_mb) << 20;
         let mut missing = 0;
         let snaps = self.cfg.restore_unsaved;
-        for mut t in s.tabs {
+        // Remembered index -> restored tab id
+        let mut ids: Vec<Option<u64>> = Vec::with_capacity(s.tabs.len());
+        for (k, mut t) in s.tabs.into_iter().enumerate() {
+            ids.push(None);
+            let pane = u8::from(s.right.contains(&k));
             // Unsaved document: load its backup; without one, a file tab falls back to the file
             if let Some(n) = t.snap.take() {
                 if snaps && snapshot::exists(&n) {
                     let untitled = n.untitled;
-                    self.add_tab(Body::Loading(snapshot::start_restore(t.path, n, (t.cursor, t.top))), untitled);
+                    let i = self.add_tab(Body::Loading(snapshot::start_restore(t.path, n, (t.cursor, t.top))), untitled);
+                    self.tabs[i].pane = pane;
+                    ids[k] = Some(self.tabs[i].id);
                     continue;
                 }
                 if n.untitled {
@@ -190,10 +224,18 @@ impl App {
                     }
                 }
             };
-            self.add_tab(body, false);
+            let i = self.add_tab(body, false);
+            self.tabs[i].pane = pane;
+            ids[k] = Some(self.tabs[i].id);
+        }
+        let index = |app: &App, k: usize| ids.get(k).copied().flatten().and_then(|id| app.tab_index(id));
+        if let Some(i) = s.other.and_then(|k| index(self, k)) {
+            self.shown[self.tabs[i].pane as usize] = self.tabs[i].id;
         }
         if !self.tabs.is_empty() {
-            self.activate(s.active.min(self.tabs.len() - 1));
+            self.active = index(self, s.active).unwrap_or(self.tabs.len() - 1);
+            self.fix_panes();
+            self.activate(self.active);
         }
         // New untitled documents continue after the restored numbers
         let last = self.tabs.iter().filter(|t| t.untitled).filter_map(|t| t.name().rsplit(' ').next()?.parse::<u32>().ok()).max();
@@ -203,9 +245,18 @@ impl App {
         }
     }
 
-    /// Open the active tab's file if it is still parked
-    pub(super) fn unpark_active(&mut self) {
-        let i = self.active;
+    /// Open the files of the shown tabs that are still parked
+    pub(super) fn unpark_shown(&mut self) {
+        for p in 0..2u8 {
+            if let Some(i) = self.shown_in(p) {
+                self.unpark(i);
+            }
+        }
+        self.fix_panes();
+    }
+
+    /// Open tab i's file if it is still parked
+    fn unpark(&mut self, i: usize) {
         let Some(t) = self.tabs.get(i).filter(|t| !t.released) else { return };
         let Body::Parked(s, _) = &t.body else { return };
         let s = s.clone();
@@ -220,7 +271,7 @@ impl App {
         let top = d.line_start(s.top.min(d.buf.len()));
         // open_big may have switched binary files to hex already
         if t.hex_mode != s.hex {
-            self.toggle_hex();
+            self.toggle_hex_at(i);
         }
         let t = &mut self.tabs[i];
         let Body::Big(d) = &mut t.body else { return };
@@ -236,6 +287,8 @@ impl App {
     /// Current tabs as remembered (untitled documents only with a backup)
     fn session_now(&self) -> Session {
         let mut s = Session::default();
+        let split = self.split();
+        let other = self.shown_in(1 - self.focus_pane()).filter(|_| split);
         for (i, t) in self.tabs.iter().enumerate() {
             let snap = snapshot::info(t);
             if t.untitled && snap.is_none() {
@@ -243,6 +296,12 @@ impl App {
             }
             if i == self.active {
                 s.active = s.tabs.len();
+            }
+            if other == Some(i) {
+                s.other = Some(s.tabs.len());
+            }
+            if t.pane == 1 {
+                s.right.push(s.tabs.len());
             }
             let path = t.path().to_path_buf();
             s.tabs.push(match &t.body {
@@ -342,8 +401,17 @@ mod tests {
                 },
             ],
             active: 1,
+            right: vec![2, 3],
+            other: Some(3),
         };
         assert_eq!(Session::parse(&s.to_text()), s);
+        // Unwritable tab skipped: indices shift
+        let mut bad = s.clone();
+        bad.tabs.insert(0, SavedTab { path: PathBuf::from("C:\\a\nb"), big: false, hex: false, cursor: 0, top: 0, snap: None });
+        bad.active = 2;
+        bad.right = vec![0, 3, 4];
+        bad.other = Some(4);
+        assert_eq!(Session::parse(&bad.to_text()), s);
         assert_eq!(Session::parse(&format!("\u{feff}{}", s.to_text())), s);
     }
 

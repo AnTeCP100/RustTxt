@@ -4,6 +4,7 @@
 //! Big-file tabs are never backed up.
 
 use crate::compare::encoding::Enc;
+use crate::core::changes::Changes;
 use crate::trf;
 use super::session::SnapInfo;
 use super::*;
@@ -60,7 +61,8 @@ impl Snap {
     pub fn discard(&mut self) {
         let _ = self.finish();
         if let (Some(f), Some(d)) = (self.file.take(), dir()) {
-            let _ = std::fs::remove_file(d.join(f));
+            let _ = std::fs::remove_file(d.join(&f));
+            let _ = std::fs::remove_file(d.join(marks_name(&f)));
         }
         self.written = None;
         self.seen = None;
@@ -68,9 +70,18 @@ impl Snap {
     }
 }
 
-/// Write the text as UTF-8 through a temporary file
-fn write_file(dir: &Path, name: &str, rope: &ropey::Rope) -> io::Result<()> {
+/// Change marks of backup `name`
+fn marks_name(name: &str) -> String {
+    format!("{name}.marks")
+}
+
+/// Write the change marks, then the text as UTF-8, each through a temporary file
+fn write_file(dir: &Path, name: &str, rope: &ropey::Rope, marks: &str) -> io::Result<()> {
     std::fs::create_dir_all(dir)?;
+    let m = marks_name(name);
+    let mtmp = dir.join(format!("{m}.tmp"));
+    std::fs::write(&mtmp, marks)?;
+    std::fs::rename(&mtmp, dir.join(&m))?;
     let tmp = dir.join(format!("{name}.tmp"));
     let mut w = io::BufWriter::new(std::fs::File::create(&tmp)?);
     for c in rope.chunks() {
@@ -106,10 +117,13 @@ pub(super) fn info(t: &Tab) -> Option<SnapInfo> {
 pub(super) fn start_restore(path: PathBuf, s: SnapInfo, restore: (u64, u64)) -> Loading {
     let (tx, rx) = std::sync::mpsc::channel();
     let file = dir().map(|d| d.join(&s.file));
+    let marks = dir().map(|d| d.join(marks_name(&s.file)));
     let enc = Enc { encoding: encoding_rs::Encoding::for_label(s.enc.as_bytes()).unwrap_or(encoding_rs::UTF_8), bom: s.bom };
     std::thread::spawn(move || {
         let r = file.ok_or_else(|| io::Error::other("backup folder unknown")).and_then(std::fs::read_to_string);
-        let _ = tx.send(r.map(|text| crate::core::rope_doc::Loaded { rope: ropey::Rope::from_str(&text), enc, had_errors: false }));
+        // Missing or unreadable marks: no marks
+        let changes = marks.and_then(|m| std::fs::read_to_string(m).ok()).and_then(|t| Changes::from_text(&t)).unwrap_or_default();
+        let _ = tx.send(r.map(|text| crate::core::rope_doc::Loaded { rope: ropey::Rope::from_str(&text), enc, had_errors: false, changes }));
     });
     Loading { path, name: s.name.clone(), rx, started: Instant::now(), cursor: 0, restore: Some(restore), snap: Some(s) }
 }
@@ -176,8 +190,8 @@ impl App {
             }
             let Body::Edit(d) = &t.body else { continue };
             let name = t.snap.file.clone().unwrap_or_else(|| new_name(t.id, &d.name));
-            let (rope, dir, n) = (d.rope().clone(), dir.clone(), name.clone());
-            t.snap.job = Some((ver, name, std::thread::spawn(move || write_file(&dir, &n, &rope))));
+            let (rope, marks, dir, n) = (d.rope().clone(), d.changes_text(), dir.clone(), name.clone());
+            t.snap.job = Some((ver, name, std::thread::spawn(move || write_file(&dir, &n, &rope, &marks))));
         }
     }
 
@@ -197,7 +211,7 @@ impl App {
                 continue;
             }
             let name = t.snap.file.clone().unwrap_or_else(|| new_name(t.id, &d.name));
-            match dir.as_deref().map(|dir| write_file(dir, &name, d.rope())) {
+            match dir.as_deref().map(|dir| write_file(dir, &name, d.rope(), &d.changes_text())) {
                 Some(Ok(())) => {
                     t.snap.file = Some(name);
                     t.snap.written = Some(ver);
@@ -240,7 +254,12 @@ impl App {
             .iter()
             .flat_map(|t| {
                 let job = t.snap.job.as_ref().map(|j| j.1.clone());
-                [t.snap.file.clone(), info(t).map(|s| s.file), job.as_ref().map(|n| format!("{n}.tmp")), job]
+                [t.snap.file.clone(), info(t).map(|s| s.file), job.as_ref().map(|n| format!("{n}.tmp")), job.as_ref().map(|n| format!("{}.tmp", marks_name(n))), job]
+            })
+            .flatten()
+            .flat_map(|n| {
+                let m = (!n.ends_with(".tmp")).then(|| marks_name(&n));
+                [Some(n), m]
             })
             .flatten()
             .collect();

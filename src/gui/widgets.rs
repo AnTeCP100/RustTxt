@@ -11,6 +11,12 @@ pub(crate) fn search_frame(style: &egui::Style) -> egui::Frame {
     egui::Frame::side_top_panel(style).fill(fill)
 }
 
+/// Toolbar panel: gray background
+pub(crate) fn toolbar_frame(style: &egui::Style) -> egui::Frame {
+    let fill = if style.visuals.dark_mode { Color32::from_gray(60) } else { Color32::from_gray(224) };
+    egui::Frame::side_top_panel(style).fill(fill)
+}
+
 /// Remove this frame's Enter key events: a single-line field used the Enter, and widgets drawn later
 /// (the text view that just got focus) must not see it again
 pub(crate) fn consume_enter(ui: &egui::Ui) {

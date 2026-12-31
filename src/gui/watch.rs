@@ -169,10 +169,10 @@ impl App {
         let t = &mut self.tabs[i];
         let name = t.name().to_string();
         if !t.is_editor() {
-            // Opened by unpark_active with the remembered position, like a restored tab
+            // Opened by unpark_shown with the remembered position, like a restored tab
             self.park_big(i);
             self.activate(i);
-            self.unpark_active();
+            self.unpark_shown();
         } else {
             let path = t.path().to_path_buf();
             let (cursor, top) = t.text().map_or((0, 0), |d| (d.cursor(), t.view.top));

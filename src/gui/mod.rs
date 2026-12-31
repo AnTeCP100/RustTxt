@@ -44,7 +44,7 @@ use crate::compare::diff::Whitespace;
 use crate::settings::Settings;
 use eframe::egui::{
     self, pos2, vec2, Align2, Color32, Event, EventFilter, FontData, FontDefinitions, FontFamily, FontId,
-    IMEPurpose, ImeEvent, Key, Modifiers, Pos2, Rect, Sense, Stroke, Vec2, ViewportCommand,
+    IMEPurpose, ImeEvent, Key, Modifiers, Pos2, Rect, Sense, Stroke, ViewportCommand,
 };
 use std::io;
 use std::path::PathBuf;
@@ -74,6 +74,13 @@ pub struct App {
     /// Counter for "新文件 n" names
     next_untitled: u32,
     tab_pos: TabPos,
+    /// Split view: id of the tab shown in each pane (0: none). The active tab's pane is focused
+    shown: [u64; 2],
+    /// Left pane's share of the width
+    split_ratio: f32,
+    /// Document areas and tab bar areas of the panes, last frame (drop targets)
+    pane_rects: [egui::Rect; 2],
+    bar_rects: [egui::Rect; 2],
     /// Unsaved-tabs checklist while open
     close_list: Option<CloseList>,
     /// Quit once all running saves finish
@@ -98,6 +105,9 @@ pub struct App {
     msg: String,
     prompt: Option<PromptKind>,
     prompt_text: String,
+    /// Replace row under the find bar (editor tabs)
+    replace_open: bool,
+    replace_text: String,
     /// Search direction: true = up
     search_up: bool,
     focus_prompt: bool,
@@ -182,6 +192,10 @@ impl App {
             next_id: 0,
             next_untitled: 0,
             tab_pos: TabPos::from_u8(cfg.tab_pos),
+            shown: [0; 2],
+            split_ratio: 0.5,
+            pane_rects: [egui::Rect::NOTHING; 2],
+            bar_rects: [egui::Rect::NOTHING; 2],
             close_list: None,
             quit_after_save: false,
             session: SessionState::default(),
@@ -202,6 +216,8 @@ impl App {
             msg: tr("拖放檔案到視窗，或按 Ctrl+O 開啟").into(),
             prompt: None,
             prompt_text: String::new(),
+            replace_open: false,
+            replace_text: String::new(),
             search_up: false,
             focus_prompt: false,
             select_prompt: false,
@@ -309,8 +325,8 @@ impl App {
                 };
                 self.tabs[i].refresh_stamp();
                 self.msg = trf!("開檔 {v1} ms", v1 = format!("{:.1}", t.elapsed().as_secs_f64() * 1000.0));
-                if binary && !self.hex_mode() {
-                    self.toggle_hex();
+                if binary && !self.tabs[i].hex_mode {
+                    self.toggle_hex_at(i);
                     self.msg.push_str(tr("  偵測到二進位檔，已切換為二進位模式（Ctrl+B 切換）"));
                 }
             }
@@ -348,8 +364,10 @@ impl App {
                         let bom = if d.enc.bom { 3 } else { 0 };
                         d.place_cursor(cursor.saturating_sub(bom));
                     }
+                    let active = i == self.active;
                     let t = &mut self.tabs[i];
-                    t.view = TextView::focused();
+                    // The other pane's tab must not take the keyboard focus
+                    t.view = if active { TextView::focused() } else { TextView::default() };
                     t.view.follow = 2;
                     if let Some((c, top)) = restore {
                         d.place_cursor(c);
@@ -431,6 +449,7 @@ impl App {
         t.find_all.stop();
         t.find_all = FindAll::default();
         t.hex_mode = false;
+        t.hex_from_edit = false;
         t.hex = HexView::default();
         t.view = TextView::focused();
         self.activate(i);
@@ -445,8 +464,11 @@ impl App {
                 d.set_cursor(off, false);
                 self.tabs[i].view.follow = 2;
             }
-            if then_hex && !self.hex_mode() {
-                self.toggle_hex();
+            if then_hex && self.tabs.get(i).is_some_and(|t| !t.hex_mode) {
+                self.toggle_hex_at(i);
+            }
+            if let Some(t) = self.tabs.get_mut(i).filter(|t| then_hex && t.hex_mode) {
+                t.hex_from_edit = true;
             }
         } else {
             self.tabs[i].body = Body::Loading(start_loading(path, cursor));
@@ -455,15 +477,23 @@ impl App {
 
     /// Toggle text / binary mode of the active tab. An editor tab switches to the big-file engine first
     fn toggle_hex(&mut self) {
-        let Some(t) = self.cur_mut() else { return };
+        self.toggle_hex_at(self.active);
+    }
+
+    fn toggle_hex_at(&mut self, i: usize) {
+        let active = i == self.active;
+        let Some(t) = self.tabs.get_mut(i) else { return };
         if t.is_editor() {
-            let i = self.active;
             self.switch_engine(i, true, true);
+            return;
+        }
+        if t.hex_mode && t.hex_from_edit {
+            self.switch_engine(i, false, false);
             return;
         }
         t.hex_mode = !t.hex_mode;
         t.view.preedit.clear();
-        t.view.focus = true;
+        t.view.focus = active;
         t.view.follow = 2;
         let Body::Big(d) = &mut t.body else { return };
         d.raw = t.hex_mode;
@@ -608,6 +638,30 @@ impl App {
         self.prompt = Some(kind);
         self.focus_prompt = true;
         self.select_prompt = true;
+        self.replace_open = false;
+    }
+
+    /// Ctrl+H: find bar with the replace row (editor tabs only)
+    fn open_replace(&mut self) {
+        match self.cur().map(|t| &t.body) {
+            Some(Body::Edit(_)) => {
+                self.open_prompt(PromptKind::Find);
+                self.replace_open = true;
+            }
+            Some(Body::Big(_)) => self.msg = tr("大檔模式不支援取代，請切換到編輯器模式").into(),
+            _ => {}
+        }
+    }
+
+    /// Replace the selected match and find the next one, or replace all
+    fn do_replace(&mut self, all: bool) {
+        let (find, with, up) = (self.prompt_text.clone(), self.replace_text.clone(), self.search_up);
+        let Some(t) = self.tabs.get_mut(self.active) else { return };
+        let Body::Edit(d) = &mut t.body else { return };
+        d.last_search = find;
+        let r = if all { d.replace_all(&with) } else { d.replace_next(&with, up) };
+        t.view.follow = 2;
+        self.msg = r.unwrap_or_else(|e| e);
     }
 
     /// Active tab is in binary mode
@@ -1201,6 +1255,7 @@ impl App {
         // Take Ctrl+Shift+F first, otherwise Ctrl+F consumes it
         let find_all = take(cmd | Modifiers::SHIFT, Key::F);
         let find = take(cmd, Key::F);
+        let replace = take(cmd, Key::H);
         let goto = take(cmd, Key::G);
         let binary = take(cmd, Key::B);
         // Take Shift+F3 first, otherwise plain F3 consumes it
@@ -1237,6 +1292,8 @@ impl App {
             self.open_find_all();
         } else if find {
             self.open_prompt(PromptKind::Find);
+        } else if replace {
+            self.open_replace();
         }
         if goto {
             self.open_prompt(PromptKind::Goto);
@@ -1272,7 +1329,7 @@ impl eframe::App for App {
         }
         self.poll_ipc(frame);
         self.poll_loading(&ctx);
-        self.unpark_active();
+        self.unpark_shown();
 
         // Drag-and-drop: files open as tabs; Ctrl+drop of 2 or 3 files compares them
         let dropped: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).collect());
@@ -1333,6 +1390,10 @@ impl eframe::App for App {
             // Shift+drop: force the big-file engine
             _ => {
                 let big = os_key(&ctx, VK_SHIFT);
+                // Split view: open in the pane under the pointer
+                if let Some(pos) = drop_pos {
+                    self.focus_pane_at(pos);
+                }
                 for p in dropped.iter().filter(|p| p.is_file()) {
                     self.open_path_with(p.clone(), big);
                 }
@@ -1363,7 +1424,7 @@ impl eframe::App for App {
             self.wheel_zoom(&ctx);
         }
         self.watch_files(&ctx);
-        self.unpark_active();
+        self.unpark_shown();
 
         let title = match self.tabs.get(self.active) {
             _ if self.compare.is_some() => format!("{} - BigEdit", self.compare.as_ref().unwrap().title()),
@@ -1382,7 +1443,7 @@ impl eframe::App for App {
 
         egui::Panel::top("menu").show(ui, |ui| self.menu(ui));
         if self.show_toolbar {
-            egui::Panel::top("toolbar").show(ui, |ui| self.toolbar(ui));
+            egui::Panel::top("toolbar").frame(widgets::toolbar_frame(ui.style())).show(ui, |ui| self.toolbar(ui));
         }
         if self.prompt.is_some() {
             egui::Panel::top("prompt").frame(search_frame(ui.style())).show(ui, |ui| self.prompt_bar(ui));
@@ -1455,17 +1516,7 @@ impl eframe::App for App {
                 self.msg = m;
             }
         } else {
-            let hex = self.hex_mode();
-            egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| {
-                if hex {
-                    let t = &mut self.tabs[self.active];
-                    let Body::Big(d) = &mut t.body else { return };
-                    let nd = if self.highlight { search_needle(d) } else { None };
-                    t.hex.show(ui, d, self.font_size, &mut t.view.follow, &mut t.view.focus, &mut self.msg, nd.as_ref(), None);
-                } else {
-                    self.editor(ui);
-                }
-            });
+            egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| self.panes(ui));
         }
         // A binary file opened into a text compare pane (header button, menu, drop)
         if let Some((s, p)) = self.compare.as_mut().and_then(|c| c.bin_request.take()) {

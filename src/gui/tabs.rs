@@ -60,6 +60,8 @@ pub(super) struct Tab {
     pub close_after_save: bool,
     /// Switch engine once the running save succeeds: Some(hex afterwards)
     pub switch_after_save: Option<bool>,
+    /// Hex view was entered from the editor engine: leaving hex returns to the editor
+    pub hex_from_edit: bool,
     /// Ctrl+N document: no file yet, first save asks for a path
     pub untitled: bool,
     /// Quitting: unsaved changes may be dropped (unchecked in the close list)
@@ -78,6 +80,8 @@ pub(super) struct Tab {
     pub stale: bool,
     /// Backup of unsaved editor text (kept across restarts)
     pub snap: snapshot::Snap,
+    /// Split view: 0 = left, 1 = right
+    pub pane: u8,
 }
 
 impl Tab {
@@ -94,6 +98,7 @@ impl Tab {
             save_keep_bak: false,
             close_after_save: false,
             switch_after_save: None,
+            hex_from_edit: false,
             untitled,
             discard: false,
             stamp: None,
@@ -103,6 +108,7 @@ impl Tab {
             released: false,
             stale: false,
             snap: Default::default(),
+            pane: 0,
         }
     }
 
@@ -267,6 +273,22 @@ enum TabAction {
     /// Close the big file's mapping, keep the tab
     Release(usize),
     Move(usize, usize),
+    /// Move to the other pane of the split view
+    ToOther(usize),
+    /// Drag released: move to the other pane if dropped there
+    Dropped(usize),
+}
+
+/// Width of the bar between the two panes
+pub(super) const SPLIT_GAP: f32 = 5.0;
+
+/// Left pane, gap, right pane of a split area
+pub(super) fn split_rects(r: Rect, ratio: f32) -> (Rect, Rect, Rect) {
+    let lw = ((r.width() - SPLIT_GAP) * ratio).round();
+    let l = Rect::from_min_size(r.min, vec2(lw, r.height()));
+    let gap = Rect::from_min_size(pos2(l.right(), r.top()), vec2(SPLIT_GAP, r.height()));
+    let rr = Rect::from_min_max(pos2(gap.right(), r.top()), r.max);
+    (l, gap, rr)
 }
 
 impl App {
@@ -296,10 +318,11 @@ impl App {
         }
     }
 
-    /// Add a tab and make it active. An untouched empty "new document" tab is replaced
+    /// Add a tab to the focused pane and make it active. An untouched empty "new document" tab is replaced
     pub(super) fn add_tab(&mut self, body: Body, untitled: bool) -> usize {
         self.next_id += 1;
-        let tab = Tab::new(self.next_id, body, untitled);
+        let mut tab = Tab::new(self.next_id, body, untitled);
+        tab.pane = self.focus_pane();
         let reuse = self.cur().is_some_and(|t| t.untitled && !t.is_dirty() && t.text().is_some_and(|d| d.len() == 0) && t.saving.is_none());
         if reuse && !untitled {
             self.tabs[self.active] = tab;
@@ -318,12 +341,99 @@ impl App {
         self.add_tab(Body::Edit(d), true);
     }
 
-    /// Ctrl+Tab / Ctrl+Shift+Tab
+    /// Ctrl+Tab / Ctrl+Shift+Tab: within the focused pane
     pub(super) fn cycle_tab(&mut self, step: isize) {
-        let n = self.tabs.len() as isize;
+        let p = self.focus_pane();
+        let idx: Vec<usize> = (0..self.tabs.len()).filter(|&i| self.tabs[i].pane == p).collect();
+        let n = idx.len() as isize;
         if n > 1 {
-            self.activate((self.active as isize + step).rem_euclid(n) as usize);
+            let k = idx.iter().position(|&i| i == self.active).unwrap_or(0) as isize;
+            self.activate(idx[(k + step).rem_euclid(n) as usize]);
         }
+    }
+
+    /// Both panes are shown
+    pub(super) fn split(&self) -> bool {
+        self.tabs.iter().any(|t| t.pane == 1)
+    }
+
+    /// Pane of the active tab
+    pub(super) fn focus_pane(&self) -> u8 {
+        self.cur().map_or(0, |t| t.pane)
+    }
+
+    /// Index of the tab shown in pane p
+    pub(super) fn shown_in(&self, p: u8) -> Option<usize> {
+        if self.cur().is_some_and(|t| t.pane == p) {
+            return Some(self.active);
+        }
+        self.tab_index(self.shown[p as usize])
+            .filter(|&i| self.tabs[i].pane == p)
+            .or_else(|| self.tabs.iter().position(|t| t.pane == p))
+    }
+
+    /// Tab to show in place of tab i when it leaves its pane: next in the same pane, else previous
+    fn neighbor_in_pane(&self, i: usize) -> Option<usize> {
+        let p = self.tabs[i].pane;
+        let same = |j: &usize| *j != i && self.tabs[*j].pane == p;
+        (i + 1..self.tabs.len()).find(same).or_else(|| (0..i).rev().find(same))
+    }
+
+    /// Left pane is never empty while the right one has tabs; remember the tab shown in each pane
+    pub(super) fn fix_panes(&mut self) {
+        if !self.tabs.iter().any(|t| t.pane == 0) {
+            for t in &mut self.tabs {
+                t.pane = 0;
+            }
+        }
+        for p in 0..2u8 {
+            self.shown[p as usize] = self.shown_in(p).map_or(0, |i| self.tabs[i].id);
+        }
+    }
+
+    /// Move tab i to the end of the other pane and focus it
+    pub(super) fn move_to_other(&mut self, i: usize) {
+        if i >= self.tabs.len() || self.tabs.len() < 2 {
+            return;
+        }
+        let p = self.tabs[i].pane;
+        if let Some(j) = self.neighbor_in_pane(i) {
+            self.shown[p as usize] = self.tabs[j].id;
+        }
+        let mut t = self.tabs.remove(i);
+        t.pane = 1 - p;
+        self.tabs.push(t);
+        self.active = self.tabs.len() - 1;
+        self.fix_panes();
+        self.focus_editor();
+    }
+
+    /// Focus the pane under pos (file drop)
+    pub(super) fn focus_pane_at(&mut self, pos: Pos2) {
+        if !self.split() {
+            return;
+        }
+        for p in 0..2u8 {
+            if self.pane_rects[p as usize].contains(pos) || self.bar_rects[p as usize].contains(pos) {
+                if let Some(i) = self.shown_in(p) {
+                    self.activate(i);
+                }
+            }
+        }
+    }
+
+    /// Area a tab dragged from pane `from` would move to if released at pos
+    fn drop_target(&self, from: u8, pos: Pos2) -> Option<Rect> {
+        if self.tabs.len() < 2 {
+            return None;
+        }
+        if self.split() {
+            let o = (1 - from) as usize;
+            return (self.pane_rects[o].contains(pos) || self.bar_rects[o].contains(pos)).then_some(self.pane_rects[o]);
+        }
+        let r = self.pane_rects[0];
+        let right = Rect::from_min_max(pos2(r.center().x, r.top()), r.max);
+        right.contains(pos).then_some(right)
     }
 
     /// Close a tab: asks when unsaved, waits for a running save
@@ -364,10 +474,17 @@ impl App {
         // Dropping the tab stops its find-all and releases its mmap
         self.tabs[i].find_all.stop();
         self.tabs[i].snap.discard();
+        // Closing the active tab shows its neighbor in the same pane, else the other pane's tab
+        let next = if i == self.active {
+            let other = 1 - self.tabs[i].pane;
+            self.neighbor_in_pane(i).or_else(|| self.shown_in(other))
+        } else {
+            Some(self.active)
+        };
+        let next_id = next.map(|j| self.tabs[j].id);
         self.tabs.remove(i);
-        if self.active > i || self.active >= self.tabs.len() {
-            self.active = self.active.saturating_sub(1);
-        }
+        self.active = next_id.and_then(|id| self.tab_index(id)).unwrap_or(0);
+        self.fix_panes();
         self.focus_editor();
     }
 
@@ -492,19 +609,19 @@ impl App {
         // must not inherit the top bar's full width
         let max_w = (ui.available_width() * 0.5).max(100.0);
         let action = match self.tab_pos {
-            TabPos::Top => egui::Panel::top("tabs_top").show(ui, |ui| self.tab_bar(ui, false)).inner,
-            TabPos::Bottom => egui::Panel::bottom("tabs_bottom").show(ui, |ui| self.tab_bar(ui, false)).inner,
+            TabPos::Top => egui::Panel::top("tabs_top").show(ui, |ui| self.tab_bars(ui, false)).inner,
+            TabPos::Bottom => egui::Panel::bottom("tabs_bottom").show(ui, |ui| self.tab_bars(ui, false)).inner,
             TabPos::Left => egui::Panel::left("tabs_left")
                 .resizable(true)
                 .default_size(200.0)
                 .size_range(100.0..=max_w)
-                .show(ui, |ui| self.tab_bar(ui, true))
+                .show(ui, |ui| self.tab_bars(ui, true))
                 .inner,
             TabPos::Right => egui::Panel::right("tabs_right")
                 .resizable(true)
                 .default_size(200.0)
                 .size_range(100.0..=max_w)
-                .show(ui, |ui| self.tab_bar(ui, true))
+                .show(ui, |ui| self.tab_bars(ui, true))
                 .inner,
         };
         if let Some(a) = action {
@@ -512,19 +629,77 @@ impl App {
         }
     }
 
-    fn tab_bar(&mut self, ui: &mut egui::Ui, vertical: bool) -> Option<TabAction> {
+    /// One bar, or two when split: side by side under the panes (top / bottom), stacked (left / right)
+    fn tab_bars(&mut self, ui: &mut egui::Ui, vertical: bool) -> Option<TabAction> {
+        if !self.split() {
+            self.bar_rects = [ui.max_rect(), Rect::NOTHING];
+            return self.tab_bar(ui, vertical, 0);
+        }
+        let mut action = None;
+        if vertical {
+            let r = ui.available_rect_before_wrap();
+            ui.allocate_rect(r, Sense::hover());
+            let h = ((r.height() - SPLIT_GAP) / 2.0).round();
+            let top = Rect::from_min_size(r.min, vec2(r.width(), h));
+            let bottom = Rect::from_min_max(pos2(r.left(), top.bottom() + SPLIT_GAP), r.max);
+            let line_y = top.bottom() + SPLIT_GAP / 2.0;
+            ui.painter().hline(r.x_range(), line_y, ui.visuals().widgets.noninteractive.bg_stroke);
+            for (p, rect) in [(0u8, top), (1u8, bottom)] {
+                self.bar_rects[p as usize] = rect;
+                ui.scope_builder(egui::UiBuilder::new().max_rect(rect).id_salt(("tab_bar", p)), |ui| {
+                    if let Some(a) = self.tab_bar(ui, true, p) {
+                        action = Some(a);
+                    }
+                });
+            }
+        } else {
+            // Same split as the panes below / above (the panel spans the central area's width)
+            let full = ui.max_rect();
+            let h = ui.spacing().interact_size.y + 6.0;
+            let r = Rect::from_min_size(ui.cursor().min, vec2(full.width(), h));
+            ui.allocate_rect(r, Sense::hover());
+            let (l, gap, rr) = split_rects(r, self.split_ratio);
+            ui.painter().vline(gap.center().x, r.y_range(), ui.visuals().widgets.noninteractive.bg_stroke);
+            for (p, rect) in [(0u8, l), (1u8, rr)] {
+                self.bar_rects[p as usize] = rect;
+                ui.scope_builder(egui::UiBuilder::new().max_rect(rect).id_salt(("tab_bar", p)), |ui| {
+                    if let Some(a) = self.tab_bar(ui, false, p) {
+                        action = Some(a);
+                    }
+                });
+            }
+        }
+        action
+    }
+
+    /// Tabs of pane p
+    fn tab_bar(&mut self, ui: &mut egui::Ui, vertical: bool, pane: u8) -> Option<TabAction> {
         let mut action = None;
         let mut rects = Vec::with_capacity(self.tabs.len());
         let mut dragging = None;
+        let split = self.split();
+        let focused = self.focus_pane() == pane;
+        let shown = self.shown_in(pane);
         let mut body = |ui: &mut egui::Ui| {
             let n = self.tabs.len();
-            for (i, t) in self.tabs.iter().enumerate() {
+            let mine: Vec<usize> = (0..n).filter(|&i| self.tabs[i].pane == pane).collect();
+            for (k, &i) in mine.iter().enumerate() {
+                let t = &self.tabs[i];
                 let width = vertical.then(|| ui.available_width());
                 let id = ui.scope_id().with(("tab", t.id));
-                let (resp, close) = tab_item(ui, id, &t.label(), t.is_dirty(), i == self.active, width);
-                rects.push(resp.rect);
-                if resp.dragged() && resp.drag_delta() != Vec2::ZERO {
+                let state = match shown == Some(i) {
+                    true if focused => TabState::Active,
+                    true => TabState::Shown,
+                    false => TabState::Normal,
+                };
+                let (resp, close) = tab_item(ui, id, &t.label(), t.is_dirty(), state, width);
+                rects.push((i, resp.rect));
+                // Also while the pointer rests: the drop hint must stay visible
+                if resp.dragged() {
                     dragging = Some(i);
+                }
+                if resp.drag_stopped() {
+                    action = Some(TabAction::Dropped(i));
                 }
                 if close || resp.middle_clicked() {
                     action = Some(TabAction::Close(i));
@@ -541,12 +716,17 @@ impl App {
                     if ui.button(tr("關閉")).clicked() {
                         action = Some(TabAction::Close(i));
                     }
-                    if ui.add_enabled(n > 1, egui::Button::new(tr("關閉其他分頁"))).clicked() {
+                    if ui.add_enabled(mine.len() > 1, egui::Button::new(tr("關閉其他分頁"))).clicked() {
                         action = Some(TabAction::CloseOthers(i));
                     }
                     let after = if vertical { tr("關閉下方的分頁") } else { tr("關閉右側的分頁") };
-                    if ui.add_enabled(i + 1 < n, egui::Button::new(after)).clicked() {
+                    if ui.add_enabled(k + 1 < mine.len(), egui::Button::new(after)).clicked() {
                         action = Some(TabAction::CloseAfter(i));
+                    }
+                    ui.separator();
+                    let r = ui.add_enabled(n > 1, egui::Button::new(tr("移到另一個檢視")));
+                    if r.on_hover_text(tr("左右分割檢視：移到另一邊（也可以把分頁拖過去）")).clicked() {
+                        action = Some(TabAction::ToOther(i));
                     }
                     ui.separator();
                     if ui.add_enabled(!untitled, egui::Button::new(tr("複製完整路徑"))).clicked() {
@@ -575,29 +755,40 @@ impl App {
             }
         };
         if vertical {
-            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            egui::ScrollArea::vertical().id_salt(("tabs_v", pane)).auto_shrink([false, false]).show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 1.0;
                 body(ui);
             });
         } else {
-            egui::ScrollArea::horizontal().show(ui, |ui| {
+            egui::ScrollArea::horizontal().id_salt(("tabs_h", pane)).show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 1.0;
                     body(ui);
                 });
             });
         }
+        let Some(i) = dragging else { return action };
+        let Some(p) = ui.ctx().pointer_interact_pos() else { return action };
+        if let Some(r) = self.drop_target(pane, p) {
+            // Over the other pane: show where the tab goes
+            let painter = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Foreground, ui.scope_id().with("tab_drop_hint")));
+            let accent = ui.visuals().selection.bg_fill;
+            painter.rect_filled(r, 0.0, accent.gamma_multiply(0.25));
+            painter.rect_stroke(r.shrink(1.0), 0.0, Stroke::new(2.0, accent), egui::StrokeKind::Inside);
+            let text = if split { tr("放開以移到另一個檢視") } else { tr("放開以分割成左右兩個檢視") };
+            painter.text(r.center(), Align2::CENTER_CENTER, text, egui::FontId::proportional(20.0), ui.visuals().strong_text_color());
+            return action;
+        }
         // Drag to reorder: move once the pointer passes the middle of another tab
         // (the middle, not the edge, so tabs of different widths do not swap back and forth)
-        if let (Some(i), Some(p)) = (dragging, ui.ctx().pointer_interact_pos()) {
-            let along = |v: Pos2| if vertical { v.y } else { v.x };
-            let x = along(p);
-            let target = (0..rects.len())
-                .filter(|&j| if j > i { x > along(rects[j].center()) } else { j < i && x < along(rects[j].center()) })
-                .max_by_key(|&j| j.abs_diff(i));
-            if let Some(j) = target {
-                action = Some(TabAction::Move(i, j));
-            }
+        let along = |v: Pos2| if vertical { v.y } else { v.x };
+        let x = along(p);
+        let Some(k) = rects.iter().position(|&(j, _)| j == i) else { return action };
+        let target = (0..rects.len())
+            .filter(|&m| if m > k { x > along(rects[m].1.center()) } else { m < k && x < along(rects[m].1.center()) })
+            .max_by_key(|&m| m.abs_diff(k));
+        if let Some(m) = target {
+            action = Some(TabAction::Move(i, rects[m].0));
         }
         action
     }
@@ -606,8 +797,21 @@ impl App {
         match a {
             TabAction::Activate(i) => self.activate(i),
             TabAction::Close(i) => self.request_close_tab(i),
-            TabAction::CloseOthers(i) => self.request_close_many((0..self.tabs.len()).filter(|&j| j != i).collect()),
-            TabAction::CloseAfter(i) => self.request_close_many((i + 1..self.tabs.len()).collect()),
+            TabAction::CloseOthers(i) => {
+                let p = self.tabs[i].pane;
+                self.request_close_many((0..self.tabs.len()).filter(|&j| j != i && self.tabs[j].pane == p).collect())
+            }
+            TabAction::CloseAfter(i) => {
+                let p = self.tabs[i].pane;
+                self.request_close_many((i + 1..self.tabs.len()).filter(|&j| self.tabs[j].pane == p).collect())
+            }
+            TabAction::ToOther(i) => self.move_to_other(i),
+            TabAction::Dropped(i) => {
+                let pos = ctx.input(|inp| inp.pointer.latest_pos());
+                if pos.and_then(|p| self.drop_target(self.tabs[i].pane, p)).is_some() {
+                    self.move_to_other(i);
+                }
+            }
             TabAction::CopyPath(i) => ctx.copy_text(self.tabs[i].path().display().to_string()),
             TabAction::Reveal(i) => reveal(self.tabs[i].path()),
             TabAction::Switch(i) => {
@@ -624,13 +828,23 @@ impl App {
                 }
             }
         }
+        self.fix_panes();
     }
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum TabState {
+    Normal,
+    /// Shown in the pane without focus (split view)
+    Shown,
+    Active,
+}
+
 /// Draw one tab: name, then a close slot (dot while unsaved, X on hover). Returns (tab, close clicked)
-fn tab_item(ui: &mut egui::Ui, id: egui::Id, label: &str, dirty: bool, active: bool, width: Option<f32>) -> (egui::Response, bool) {
+fn tab_item(ui: &mut egui::Ui, id: egui::Id, label: &str, dirty: bool, state: TabState, width: Option<f32>) -> (egui::Response, bool) {
     const PAD: f32 = 8.0;
     const X: f32 = 16.0;
+    let active = state == TabState::Active;
     let h = ui.spacing().interact_size.y + 6.0;
     let color = if active { ui.visuals().strong_text_color() } else { ui.visuals().text_color() };
     let max_text = width.map_or(220.0, |w| (w - PAD * 3.0 - X).max(10.0));
@@ -647,6 +861,8 @@ fn tab_item(ui: &mut egui::Ui, id: egui::Id, label: &str, dirty: bool, active: b
     let accent = v.selection.bg_fill;
     let fill = if active {
         accent.gamma_multiply(0.3)
+    } else if state == TabState::Shown {
+        accent.gamma_multiply(0.12)
     } else if resp.hovered() {
         v.widgets.hovered.weak_bg_fill
     } else {

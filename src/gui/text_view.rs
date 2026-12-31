@@ -5,11 +5,16 @@ use crate::i18n::tr;
 use crate::trf;
 use super::*;
 use super::widgets::HIGHLIGHT;
+use crate::core::changes::Mark;
 
 const SCROLLBAR_W: f32 = 14.0;
 const PAD_X: f32 = 6.0;
 /// Width of the line-select strip at the left edge
 const SEL_STRIP_W: f32 = 8.0;
+/// Change history bar (editor mode)
+const CHANGE_W: f32 = 2.0;
+const CHANGE_UNSAVED: Color32 = Color32::from_rgb(255, 150, 30);
+const CHANGE_SAVED: Color32 = Color32::from_rgb(70, 180, 80);
 
 fn normalize_newlines(s: &str, nl: &[u8]) -> Vec<u8> {
     let s = s.replace("\r\n", "\n");
@@ -407,6 +412,31 @@ impl TextView {
             }
         }
 
+        // Change history: bar at the right edge of the gutter, triangles where lines were deleted
+        if let (Some(ch), Some(fl)) = (d.changes().filter(|c| !c.is_empty()), first_line) {
+            let x1 = gutter_rect.right() - 1.0;
+            let x0 = x1 - CHANGE_W;
+            let color = |m: Mark| match m {
+                Mark::Unsaved => CHANGE_UNSAVED,
+                Mark::Saved => CHANGE_SAVED,
+            };
+            for r in 0..lines.len() {
+                if let Some(m) = ch.line(fl + r as u64) {
+                    let y = rect.top() + r as f32 * line_h;
+                    painter.rect_filled(Rect::from_min_max(pos2(x0, y), pos2(x1, y + line_h)), 0.0, color(m));
+                }
+            }
+            let h = (line_h * 0.3).clamp(3.0, 6.0);
+            for r in 0..=lines.len() {
+                if let Some(m) = ch.del(fl + r as u64) {
+                    let y = rect.top() + r as f32 * line_h;
+                    let tip = pos2(x1, y);
+                    let pts = vec![pos2(x0 - h, y - h), pos2(x0 - h, y + h), tip];
+                    painter.add(egui::Shape::convex_polygon(pts, color(m), Stroke::NONE));
+                }
+            }
+        }
+
         // Gap markers: above each visible line, and below the last line (insertion at EOF)
         if let (Some(dc), Some(fl)) = (o.decor, first_line) {
             for r in 0..=lines.len() {
@@ -482,16 +512,63 @@ impl TextView {
 }
 
 impl App {
-    /// Main editor (normal mode)
-    pub(super) fn editor(&mut self, ui: &mut egui::Ui) {
-        let Some(t) = self.tabs.get_mut(self.active) else {
-            let rect = ui.available_rect_before_wrap();
-            ui.allocate_rect(rect, Sense::hover());
-            let painter = ui.painter_at(rect);
-            painter.rect_filled(rect, 0.0, ui.visuals().extreme_bg_color);
-            painter.text(rect.center(), Align2::CENTER_CENTER, tr("拖放檔案到這裡，或按 Ctrl+O 開啟"), FontId::proportional(18.0), ui.visuals().weak_text_color());
+    /// Document area (normal mode): one pane, or two side by side
+    pub(super) fn panes(&mut self, ui: &mut egui::Ui) {
+        let full = ui.available_rect_before_wrap();
+        ui.allocate_rect(full, Sense::hover());
+        if self.tabs.is_empty() {
+            self.pane_rects = [full, Rect::NOTHING];
+            let painter = ui.painter_at(full);
+            painter.rect_filled(full, 0.0, ui.visuals().extreme_bg_color);
+            painter.text(full.center(), Align2::CENTER_CENTER, tr("拖放檔案到這裡，或按 Ctrl+O 開啟"), FontId::proportional(18.0), ui.visuals().weak_text_color());
             return;
-        };
+        }
+        if !self.split() {
+            self.pane_rects = [full, Rect::NOTHING];
+            self.pane(ui, full, 0);
+            return;
+        }
+        let (l, gap, r) = super::tabs::split_rects(full, self.split_ratio);
+        self.pane_rects = [l, r];
+        // Drag the gap to resize
+        let resp = ui.interact(gap, ui.scope_id().with("split_gap"), Sense::drag()).on_hover_cursor(egui::CursorIcon::ResizeHorizontal);
+        if resp.dragged() {
+            if let Some(p) = resp.interact_pointer_pos() {
+                self.split_ratio = ((p.x - full.left()) / full.width()).clamp(0.1, 0.9);
+            }
+        }
+        let v = ui.visuals();
+        let fill = if resp.hovered() || resp.dragged() { v.widgets.hovered.bg_fill } else { v.widgets.noninteractive.bg_stroke.color };
+        ui.painter().rect_filled(gap, 0.0, fill);
+        self.pane(ui, l, 0);
+        self.pane(ui, r, 1);
+    }
+
+    /// The tab shown in pane p; focusing it makes it the active tab
+    fn pane(&mut self, ui: &mut egui::Ui, rect: Rect, p: u8) {
+        let Some(i) = self.shown_in(p) else { return };
+        // A pending focus request of a tab that is not active would steal the keyboard
+        if i != self.active {
+            self.tabs[i].view.focus = false;
+        }
+        // The active tab is about to take the focus: the old focus here does not count
+        let pending = self.cur().is_some_and(|t| t.view.focus);
+        let mut hit = false;
+        ui.scope_builder(egui::UiBuilder::new().max_rect(rect).id_salt(("pane", p)), |ui| hit = self.tab_body(ui, i));
+        if hit && !pending && i != self.active && i < self.tabs.len() {
+            self.active = i;
+            self.fix_panes();
+        }
+    }
+
+    /// Draw tab i's document. Returns true if it has the keyboard focus or was clicked
+    fn tab_body(&mut self, ui: &mut egui::Ui, i: usize) -> bool {
+        let t = &mut self.tabs[i];
+        if t.hex_mode {
+            let Body::Big(d) = &mut t.body else { return false };
+            let nd = if self.highlight { search_needle(d) } else { None };
+            return t.hex.show(ui, d, self.font_size, &mut t.view.follow, &mut t.view.focus, &mut self.msg, nd.as_ref(), None);
+        }
         let opts = |needle, decor| ViewOpts { font_size: self.font_size, needle, decor, line_numbers: true, max_top: None };
         let wanted = t.syntax_wanted(self.cmp_syntax);
         let out = match &mut t.body {
@@ -520,11 +597,11 @@ impl App {
             }
             Body::Loading(l) => {
                 let rect = ui.available_rect_before_wrap();
-                ui.allocate_rect(rect, Sense::hover());
+                let resp = ui.allocate_rect(rect, Sense::click());
                 let painter = ui.painter_at(rect);
                 painter.rect_filled(rect, 0.0, ui.visuals().extreme_bg_color);
                 painter.text(rect.center(), Align2::CENTER_CENTER, trf!("載入中… {name}", name = l.name), FontId::proportional(18.0), ui.visuals().weak_text_color());
-                return;
+                return resp.clicked();
             }
             // Released: click to reopen
             Body::Parked(_, name) if t.released => {
@@ -534,21 +611,23 @@ impl App {
                 painter.rect_filled(rect, 0.0, ui.visuals().extreme_bg_color);
                 let text = trf!("已釋放「{name}」\n點一下重新開啟", name = name);
                 painter.text(rect.center(), Align2::CENTER_CENTER, text, FontId::proportional(18.0), ui.visuals().weak_text_color());
-                if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                let clicked = resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked();
+                if clicked {
                     t.released = false;
                     ui.ctx().request_repaint();
                 }
-                return;
+                return clicked;
             }
             // Activated this frame: opened at the start of the next one
             Body::Parked(..) => {
                 ui.ctx().request_repaint();
-                return;
+                return false;
             }
         };
         if let Some(m) = out.msg {
             self.msg = m;
         }
+        out.focused || out.pointer
     }
 }
 

@@ -78,6 +78,14 @@ impl App {
                 if ui.add_enabled(can_find, egui::Button::new(tr("搜尋…")).shortcut_text("Ctrl+F")).clicked() {
                     self.open_prompt(PromptKind::Find);
                 }
+                let editor = !comparing && self.cur().is_some_and(|t| matches!(t.body, Body::Edit(_)));
+                if ui
+                    .add_enabled(editor, egui::Button::new(tr("取代…")).shortcut_text("Ctrl+H"))
+                    .on_disabled_hover_text(tr("只有編輯器模式可以取代"))
+                    .clicked()
+                {
+                    self.open_replace();
+                }
                 if ui.add_enabled(can_find, egui::Button::new(tr("找下一個")).shortcut_text("F3")).clicked() {
                     self.find_dir(false);
                 }
@@ -239,6 +247,11 @@ impl App {
     pub(super) fn prompt_bar(&mut self, ui: &mut egui::Ui) {
         let Some(kind) = self.prompt else { return };
         let comparing_bar = self.compare.is_some();
+        let replace_row = kind == PromptKind::Find
+            && self.replace_open
+            && !comparing_bar
+            && self.bin.is_none()
+            && self.cur().is_some_and(|t| matches!(t.body, Body::Edit(_)));
         ui.horizontal(|ui| {
             ui.label(match (kind, (self.hex_mode() && !comparing_bar) || self.bin.is_some()) {
                 (PromptKind::Find, _) => tr("搜尋:"),
@@ -273,6 +286,10 @@ impl App {
                     ui.add_enabled(!hex, egui::Checkbox::new(d.match_case_mut(), tr("大小寫需一致")))
                         .on_hover_text(tr("不勾選時英文字母不分大小寫"))
                         .on_disabled_hover_text(tr("十六進位搜尋一律完全相同"));
+                    if let Some(x) = d.extended_mut() {
+                        ui.add_enabled(!hex, egui::Checkbox::new(x, tr("延伸模式")))
+                            .on_hover_text(trf!("搜尋和取代的 {codes} 代表換行、歸位、Tab、反斜線", codes = r"\n \r \t \\"));
+                    }
                 }
                 // Direction toggle: Enter searches in the current direction, Shift+Enter reverses
                 if ui.selectable_label(self.search_up, tr("▲ 向上")).on_hover_text(tr("向上搜尋")).clicked() {
@@ -306,6 +323,30 @@ impl App {
                 self.run_prompt();
             }
         });
+        if !replace_row || self.prompt.is_none() {
+            return;
+        }
+        let hex = self.cur().is_some_and(|t| matches!(&t.body, Body::Edit(d) if d.search_hex));
+        let mut act = None;
+        ui.horizontal(|ui| {
+            ui.label(tr("取代為:"));
+            let r = egui::TextEdit::singleline(&mut self.replace_text).desired_width(320.0).show(ui).response;
+            let enter = r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+            if enter {
+                super::widgets::consume_enter(ui);
+                r.request_focus();
+            }
+            let tip = tr("十六進位搜尋不支援取代");
+            if ui.add_enabled(!hex, egui::Button::new(tr("取代"))).on_hover_text(tr("取代選取的符合字串，再找下一個")).on_disabled_hover_text(tip).clicked() || (enter && !hex) {
+                act = Some(false);
+            }
+            if ui.add_enabled(!hex, egui::Button::new(tr("全部取代"))).on_hover_text(tr("取代整份文件，可一次復原")).on_disabled_hover_text(tip).clicked() {
+                act = Some(true);
+            }
+        });
+        if let Some(all) = act {
+            self.do_replace(all);
+        }
     }
 
     pub(super) fn status_bar(&mut self, ui: &mut egui::Ui) {

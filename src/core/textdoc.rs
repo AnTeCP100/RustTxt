@@ -7,6 +7,16 @@ use crate::core::pattern::Pattern;
 use crate::core::search::{Dir, Job};
 
 pub trait TextDoc {
+    /// Change history marks (editor engine only)
+    fn changes(&self) -> Option<&crate::core::changes::Changes> {
+        None
+    }
+
+    /// Extended search mode flag (\n \r \t; editor engine only)
+    fn extended_mut(&mut self) -> Option<&mut bool> {
+        None
+    }
+
     // ---- geometry ----
     fn len(&self) -> u64;
     /// Total lines (None while a line index is being built)

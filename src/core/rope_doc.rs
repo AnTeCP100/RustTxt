@@ -3,6 +3,7 @@
 //! Used for files below the editor size limit; big files keep the mmap engine (`Doc`).
 
 use crate::compare::encoding::{self, Enc, Unmappable};
+use crate::core::changes::{Changes, Region, Shape};
 use crate::core::doc::{char_width, decode, human, parse_hex, MAX_CLIPBOARD, MAX_LINE_READ};
 use crate::core::fsutil::{self, Backup, ReplaceError};
 use crate::core::pattern::Pattern;
@@ -27,11 +28,15 @@ enum EditKind {
     Delete,
 }
 
-/// One replacement: `del` was removed at `pos` and `ins` put there
+/// One replacement: `del` was removed at `pos` and `ins` put there.
+/// It turned lines [line, line + old.n) into [line, line + new.n); old / new are their change marks
 struct Edit {
     pos: u64,
     del: String,
     ins: String,
+    line: u64,
+    old: Region,
+    new: Region,
 }
 
 /// One undo step
@@ -40,6 +45,42 @@ struct Group {
     edits: Vec<Edit>,
     before: u64,
     after: u64,
+    /// Replace all: marks are kept whole instead of per edit
+    batch: Option<Box<Batch>>,
+}
+
+/// Replace all: the whole text and marks before and after (clones share the rope's nodes)
+struct Batch {
+    old_rope: Rope,
+    new_rope: Rope,
+    before: Changes,
+    after: Changes,
+    /// Lines [start, end) of the replaced text before the step (marked unsaved when undone past the save point)
+    lines: Vec<(u64, u64)>,
+}
+
+/// Extended mode: \n \r \t \\ become the characters; other backslashes stay as typed
+pub fn unescape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut it = s.chars();
+    while let Some(c) = it.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        match it.next() {
+            Some('n') => out.push('\n'),
+            Some('r') => out.push('\r'),
+            Some('t') => out.push('\t'),
+            Some('\\') => out.push('\\'),
+            Some(o) => {
+                out.push('\\');
+                out.push(o);
+            }
+            None => out.push('\\'),
+        }
+    }
+    out
 }
 
 /// Result of loading a file (built in a background thread)
@@ -47,6 +88,8 @@ pub struct Loaded {
     pub rope: Rope,
     pub enc: Enc,
     pub had_errors: bool,
+    /// Change marks restored from a backup
+    pub changes: Changes,
 }
 
 /// Read, detect the encoding, decode and build the rope
@@ -65,7 +108,7 @@ pub fn load(path: &Path) -> io::Result<Loaded> {
         let d = encoding::decode(&bytes, enc);
         (d.text, d.had_errors)
     };
-    Ok(Loaded { rope: Rope::from_str(&text), enc, had_errors })
+    Ok(Loaded { rope: Rope::from_str(&text), enc, had_errors, changes: Changes::default() })
 }
 
 /// Guess from the head; check the whole file only if the head looks like UTF-8 but the file is not
@@ -123,6 +166,32 @@ fn find_in(rope: &Rope, pat: &Pattern, lo: u64, hi: u64) -> Option<u64> {
         pos = end + 1 - n;
     }
     None
+}
+
+/// Every non-overlapping match, scanning the rope once
+fn find_all_in(rope: &Rope, pat: &Pattern) -> Vec<u64> {
+    let len = rope.len_bytes() as u64;
+    let n = pat.len() as u64;
+    let mut hits = Vec::new();
+    if n == 0 {
+        return hits;
+    }
+    let mut pos = 0;
+    while pos + n <= len {
+        let end = (pos + SEARCH_WINDOW + n - 1).min(len);
+        let buf = read_rope(rope, pos, end);
+        let mut i = 0;
+        while let Some(k) = pat.find(&buf[i..]) {
+            hits.push(pos + (i + k) as u64);
+            i += k + n as usize;
+        }
+        if end == len {
+            break;
+        }
+        // Next window: after the last match, keeping n - 1 bytes of overlap
+        pos = (pos + i as u64).max(end + 1 - n);
+    }
+    hits
 }
 
 /// Last match lying entirely within [lo, hi)
@@ -200,6 +269,8 @@ pub struct EdDoc {
     pub last_search: String,
     pub search_hex: bool,
     pub match_case: bool,
+    /// Extended search / replace: \n \r \t \\
+    pub extended: bool,
     pub newline: &'static [u8],
     pub enc: Enc,
     /// Undecodable bytes were replaced by U+FFFD on load
@@ -214,6 +285,7 @@ pub struct EdDoc {
     version: u64,
     /// Lowest byte offset changed since the last take_changed_from (u64::MAX = none)
     changed_from: u64,
+    changes: Changes,
 }
 
 impl EdDoc {
@@ -230,6 +302,7 @@ impl EdDoc {
             last_search: String::new(),
             search_hex: false,
             match_case: false,
+            extended: false,
             newline,
             enc: l.enc,
             had_errors: l.had_errors,
@@ -241,7 +314,13 @@ impl EdDoc {
             saved_group: 0,
             version: 0,
             changed_from: u64::MAX,
+            changes: l.changes,
         }
+    }
+
+    /// Change marks as text for a backup (unsaved marks only)
+    pub fn changes_text(&self) -> String {
+        self.changes.to_text()
     }
 
     /// The text (cloning is O(1): background syntax highlighting)
@@ -257,7 +336,7 @@ impl EdDoc {
 
     /// Empty untitled document
     pub fn empty(name: String) -> Self {
-        let mut d = EdDoc::new(Path::new(""), Loaded { rope: Rope::new(), enc: Enc::UTF8, had_errors: false });
+        let mut d = EdDoc::new(Path::new(""), Loaded { rope: Rope::new(), enc: Enc::UTF8, had_errors: false, changes: Changes::default() });
         d.name = name;
         d
     }
@@ -305,7 +384,7 @@ impl EdDoc {
     fn begin(&mut self, kind: EditKind) {
         if self.last_edit != kind || self.cursor != self.last_edit_pos || self.undo.is_empty() {
             self.next_group += 1;
-            self.undo.push(Group { id: self.next_group, edits: Vec::new(), before: self.cursor, after: self.cursor });
+            self.undo.push(Group { id: self.next_group, edits: Vec::new(), before: self.cursor, after: self.cursor, batch: None });
         }
         self.redo.clear();
         self.last_edit = kind;
@@ -315,6 +394,9 @@ impl EdDoc {
     fn replace(&mut self, a: u64, b: u64, ins: &str) {
         let (ca, cb) = (self.char_at(a), self.char_at(b));
         let del = self.rope.slice(ca..cb).to_string();
+        let line = self.rope.char_to_line(ca) as u64;
+        let old_n = self.rope.char_to_line(cb) as u64 - line + 1;
+        let shape = self.edit_shape(a, b, ins, old_n);
         if ca < cb {
             self.rope.remove(ca..cb);
         }
@@ -323,15 +405,49 @@ impl EdDoc {
         }
         self.version += 1;
         self.changed_from = self.changed_from.min(self.rope.char_to_byte(ca) as u64);
+        let new_n = self.lines_from(line, a + ins.len() as u64);
+        let (old, new) = self.changes.record(line, old_n, new_n, shape);
         let g = self.undo.last_mut().expect("begin() before replace()");
         // Typing: extend the previous insert instead of storing one edit per key
         if let Some(l) = g.edits.last_mut() {
             if del.is_empty() && l.del.is_empty() && l.pos + l.ins.len() as u64 == a {
                 l.ins.push_str(ins);
+                let end = l.pos + l.ins.len() as u64;
+                let n = self.rope.byte_to_line(end.min(self.rope.len_bytes() as u64) as usize) as u64 - l.line + 1;
+                l.new = self.changes.extract(l.line, n);
                 return;
             }
         }
-        g.edits.push(Edit { pos: a, del, ins: ins.to_string() });
+        g.edits.push(Edit { pos: a, del, ins: ins.to_string(), line, old, new });
+    }
+
+    /// Lines from `line` through the one holding byte `end`
+    fn lines_from(&self, line: u64, end: u64) -> u64 {
+        (self.rope.byte_to_line(end.min(self.len()) as usize) as u64).max(line) - line + 1
+    }
+
+    /// How replacing [a, b) (spanning old_n lines) with ins changes its lines; read before the edit
+    fn edit_shape(&self, a: u64, b: u64, ins: &str, old_n: u64) -> Shape {
+        let at_start = |o: u64| self.line_start(o) == o;
+        let at_end = |o: u64| self.line_end(o) == o;
+        let brk = |c: Option<char>| matches!(c, Some('\n' | '\r'));
+        if ins.is_empty() && old_n > 1 {
+            if at_start(a) && at_start(b) {
+                return Shape::DelAbove;
+            }
+            if at_end(a) && at_end(b) {
+                return Shape::DelBelow;
+            }
+        }
+        if a == b && !ins.is_empty() {
+            if at_start(a) && brk(ins.chars().last()) {
+                return Shape::KeepBottom;
+            }
+            if at_end(a) && brk(ins.chars().next()) {
+                return Shape::KeepTop;
+            }
+        }
+        Shape::Lines
     }
 
     /// Record the cursor after the current group's last change
@@ -352,6 +468,13 @@ impl EdDoc {
         }
         self.version += 1;
         self.changed_from = self.changed_from.min(self.rope.char_to_byte(ca) as u64);
+    }
+
+    /// Swap in a whole text (undo / redo of replace all)
+    fn set_rope(&mut self, r: Rope) {
+        self.rope = r;
+        self.version += 1;
+        self.changed_from = 0;
     }
 
     // ---------- search helpers ----------
@@ -395,6 +518,125 @@ impl EdDoc {
             }
             None => Err(trf!("找不到 \"{last_search}\"", last_search = self.last_search)),
         }
+    }
+
+    // ---------- replace ----------
+
+    /// Replace the selection if it is a match, then select the next match in the direction
+    pub fn replace_next(&mut self, with: &str, up: bool) -> Result<String, String> {
+        if self.last_search.trim().is_empty() {
+            return Err(tr("請先輸入搜尋字串").into());
+        }
+        let pat = self.search_pattern()?;
+        let with = if self.extended { unescape(with) } else { with.to_string() };
+        let mut done = false;
+        if let Some((s, e)) = self.selection() {
+            if e - s == pat.len() as u64 && pat.find(&self.read(s, e)) == Some(0) {
+                self.last_edit = EditKind::None;
+                self.begin(EditKind::Insert);
+                self.replace(s, e, &with);
+                self.cursor = if up { s } else { s + with.len() as u64 };
+                self.anchor = None;
+                self.seal();
+                self.last_edit = EditKind::None;
+                done = true;
+            }
+        }
+        let found = if up { self.find_dir(false, false) } else { self.find_dir(true, true) };
+        match (done, found) {
+            (true, Ok(_)) => Ok(tr("已取代 1 處").into()),
+            (true, Err(_)) => Ok(tr("已取代 1 處，沒有其他符合的了").into()),
+            (false, r) => r,
+        }
+    }
+
+    /// Replace every match as one undo step
+    pub fn replace_all(&mut self, with: &str) -> Result<String, String> {
+        if self.last_search.trim().is_empty() {
+            return Err(tr("請先輸入搜尋字串").into());
+        }
+        let pat = self.search_pattern()?;
+        let n = pat.len() as u64;
+        if n == 0 {
+            return Err(tr("請先輸入搜尋字串").into());
+        }
+        let t = Instant::now();
+        let hits = find_all_in(&self.rope, &pat);
+        if hits.is_empty() {
+            return Err(trf!("找不到 \"{last_search}\"", last_search = self.last_search));
+        }
+        let with = if self.extended { unescape(with) } else { with.to_string() };
+        let w = with.len() as u64;
+        let line = |r: &Rope, o: u64| r.byte_to_line(o.min(r.len_bytes() as u64) as usize) as u64;
+        // Without line breaks in either string, every match stays on its line
+        let brk = |s: &str| s.contains(['\n', '\r']);
+        let needle = if self.extended { unescape(&self.last_search) } else { self.last_search.clone() };
+        let (nb, wb) = (brk(&needle), brk(&with));
+        let old: Vec<(u64, u64)> = hits
+            .iter()
+            .map(|&p| {
+                let a = line(&self.rope, p);
+                (a, if nb { line(&self.rope, p + n) } else { a })
+            })
+            .collect();
+        let before = self.changes.clone();
+        self.last_edit = EditKind::None;
+        self.begin(EditKind::Insert);
+        // Build the new text in one pass (matches lie on char boundaries)
+        let len = self.len();
+        let mut out = String::with_capacity((len + hits.len() as u64 * w.saturating_sub(n)) as usize);
+        let (mut h, mut cs, mut skip) = (0, 0u64, 0u64);
+        for c in self.rope.chunks() {
+            let ce = cs + c.len() as u64;
+            // Copy point: chunk start, or past a match that ran into this chunk
+            let mut i = cs.max(skip);
+            while h < hits.len() && hits[h] < ce {
+                let p = hits[h];
+                out.push_str(&c[(i - cs) as usize..(p - cs) as usize]);
+                out.push_str(&with);
+                i = p + n;
+                h += 1;
+                if i > ce {
+                    break;
+                }
+            }
+            if i < ce {
+                out.push_str(&c[(i - cs) as usize..]);
+            }
+            skip = i;
+            cs = ce;
+        }
+        let old_rope = std::mem::replace(&mut self.rope, Rope::from_str(&out));
+        drop(out);
+        self.version += 1;
+        self.changed_from = self.changed_from.min(hits[0]);
+        let spans: Vec<_> = hits
+            .iter()
+            .enumerate()
+            .map(|(i, &p)| {
+                let (o0, o1) = old[i];
+                if !nb && !wb {
+                    return (o0, o1, o0, o1);
+                }
+                let np = p - i as u64 * n + i as u64 * w;
+                (o0, o1, line(&self.rope, np), line(&self.rope, np + w))
+            })
+            .collect();
+        self.changes.record_spans(&spans);
+        let lines = old.iter().map(|&(a, b)| (a, b + 1)).collect();
+        let after = self.changes.clone();
+        let new_rope = self.rope.clone();
+        let g = self.undo.last_mut().expect("begin() before replace_all");
+        g.batch = Some(Box::new(Batch { old_rope, new_rope, before, after, lines }));
+        let c = self.cursor.min(self.len());
+        self.place_cursor(c);
+        self.seal();
+        self.last_edit = EditKind::None;
+        Ok(trf!(
+            "已取代 {n} 處 ({ms} ms)",
+            n = hits.len(),
+            ms = format!("{:.1}", t.elapsed().as_secs_f64() * 1000.0)
+        ))
     }
 
     // ---------- save ----------
@@ -463,6 +705,7 @@ impl EdDoc {
 
     fn saved_at(&mut self, path: &Path, enc: Enc) {
         self.saved_group = self.undo.last().map_or(0, |g| g.id);
+        self.changes.save();
         self.last_edit = EditKind::None;
         self.enc = enc;
         self.had_errors = false;
@@ -498,6 +741,14 @@ fn detect_newline(r: &Rope) -> &'static [u8] {
 }
 
 impl TextDoc for EdDoc {
+    fn changes(&self) -> Option<&Changes> {
+        Some(&self.changes)
+    }
+
+    fn extended_mut(&mut self) -> Option<&mut bool> {
+        Some(&mut self.extended)
+    }
+
     fn len(&self) -> u64 {
         self.rope.len_bytes() as u64
     }
@@ -730,8 +981,21 @@ impl TextDoc for EdDoc {
 
     fn undo(&mut self) -> bool {
         let Some(g) = self.undo.pop() else { return false };
+        // Going back past the save point: the restored text differs from the file
+        let past_save = g.id <= self.saved_group;
         for e in g.edits.iter().rev() {
             self.apply(e.pos, e.ins.len(), &e.del);
+            if g.batch.is_none() {
+                let old = if past_save { e.old.unsaved() } else { e.old.clone() };
+                self.changes.splice(e.line, e.new.n, &old);
+            }
+        }
+        if let Some(b) = &g.batch {
+            self.set_rope(b.old_rope.clone());
+            self.changes = b.before.clone();
+            if past_save {
+                self.changes.mark_unsaved(&b.lines);
+            }
         }
         self.cursor = g.before.min(self.len());
         self.anchor = None;
@@ -744,6 +1008,13 @@ impl TextDoc for EdDoc {
         let Some(g) = self.redo.pop() else { return false };
         for e in &g.edits {
             self.apply(e.pos, e.del.len(), &e.ins);
+            if g.batch.is_none() {
+                self.changes.splice(e.line, e.old.n, &e.new);
+            }
+        }
+        if let Some(b) = &g.batch {
+            self.set_rope(b.new_rope.clone());
+            self.changes = b.after.clone();
         }
         self.cursor = g.after.min(self.len());
         self.anchor = None;
@@ -783,6 +1054,8 @@ impl TextDoc for EdDoc {
     fn search_pattern(&self) -> Result<Pattern, String> {
         if self.search_hex {
             Ok(Pattern::exact(&parse_hex(&self.last_search)?))
+        } else if self.extended {
+            Ok(Pattern::new(unescape(&self.last_search).as_bytes(), self.match_case))
         } else {
             Ok(Pattern::new(self.last_search.as_bytes(), self.match_case))
         }
@@ -843,7 +1116,7 @@ mod tests {
     use super::*;
 
     fn doc(text: &str) -> EdDoc {
-        EdDoc::new(Path::new("t.txt"), Loaded { rope: Rope::from_str(text), enc: Enc::UTF8, had_errors: false })
+        EdDoc::new(Path::new("t.txt"), Loaded { rope: Rope::from_str(text), enc: Enc::UTF8, had_errors: false, changes: Changes::default() })
     }
 
     #[test]
@@ -888,6 +1161,91 @@ mod tests {
         assert_eq!(d.read(0, 99), "Axyz文\n".as_bytes());
         d.undo();
         assert_eq!(d.read(0, 99), "中xyz文\n".as_bytes());
+    }
+
+    #[test]
+    fn change_marks_follow_edits_undo_and_save() {
+        use crate::core::changes::Mark::*;
+        let mut d = doc("a\nb\nc\nd\n");
+        let ch = |d: &EdDoc| (0..6).map(|l| d.changes.line(l)).collect::<Vec<_>>();
+        // Type on line 2
+        d.set_cursor(4, false);
+        d.insert(b"x");
+        assert_eq!(ch(&d), vec![None, None, Some(Unsaved), None, None, None]);
+        // Enter at the end of line 0: only the new line is marked, line 2 moves to 3
+        d.set_cursor(1, false);
+        d.insert_newline();
+        assert_eq!(ch(&d), vec![None, Some(Unsaved), None, Some(Unsaved), None, None]);
+        d.undo();
+        assert_eq!(ch(&d), vec![None, None, Some(Unsaved), None, None, None]);
+        d.undo();
+        assert!(d.changes.is_empty());
+        d.redo();
+        d.redo();
+        assert_eq!(d.read(0, 99), b"a\n\nb\nxc\nd\n");
+        // Save: unsaved marks turn saved
+        d.saved_group = d.undo.last().unwrap().id;
+        d.changes.save();
+        assert_eq!(d.changes.line(3), Some(Saved));
+        // Delete the whole line "d\n" (start of line 4 to start of line 5): marker only
+        d.set_sel(Some(8), 10);
+        d.delete_selection();
+        assert_eq!((d.changes.line(4), d.changes.del(4)), (None, Some(Unsaved)));
+        d.undo();
+        assert_eq!(d.changes.del(4), None);
+        // Undo the Enter past the save point: the restored line is unsaved
+        d.undo();
+        assert_eq!(d.read(0, 99), b"a\nb\nxc\nd\n");
+        assert_eq!(ch(&d), vec![Some(Unsaved), None, Some(Saved), None, None, None]);
+        // Backspace on an empty line removes the line: marker below line 0
+        let mut d = doc("a\n\nb");
+        d.set_cursor(2, false);
+        d.backspace();
+        assert_eq!((d.changes.line(0), d.changes.del(1)), (None, Some(Unsaved)));
+    }
+
+    #[test]
+    fn replace_next_and_all_with_undo_and_marks() {
+        use crate::core::changes::Mark::*;
+        let mut d = doc("foo a\nbar\nfoo foo\nend");
+        d.last_search = "FOO".into();
+        // First call only selects the match
+        d.replace_next("x", false).unwrap();
+        assert_eq!(d.selection(), Some((0, 3)));
+        let m = d.replace_next("x", false).unwrap();
+        assert!(m.contains("已取代 1 處"));
+        assert_eq!(d.read(0, 99), b"x a\nbar\nfoo foo\nend");
+        assert_eq!(d.selection(), Some((8, 11)));
+        d.undo();
+        assert_eq!(d.read(0, 99), b"foo a\nbar\nfoo foo\nend");
+        assert!(d.changes.is_empty());
+        // Replace all: one undo step, marks on lines 0 and 2 only
+        let m = d.replace_all("yy").unwrap();
+        assert!(m.contains("已取代 3 處"));
+        assert_eq!(d.read(0, 99), b"yy a\nbar\nyy yy\nend");
+        assert_eq!((0..4).map(|l| d.changes.line(l)).collect::<Vec<_>>(), vec![Some(Unsaved), None, Some(Unsaved), None]);
+        d.undo();
+        assert_eq!(d.read(0, 99), b"foo a\nbar\nfoo foo\nend");
+        assert!(d.changes.is_empty());
+        d.redo();
+        assert_eq!(d.read(0, 99), b"yy a\nbar\nyy yy\nend");
+        assert_eq!(d.changes.line(2), Some(Unsaved));
+        // Extended mode: join lines, marks shift
+        let mut d = doc("a\nb\nc\nd\ne");
+        d.set_cursor(8, false);
+        d.insert(b"!");
+        assert_eq!(d.changes.line(4), Some(Unsaved));
+        d.extended = true;
+        d.last_search = "b\\nc".into();
+        assert!(d.replace_all("B\\tC").unwrap().contains("已取代 1 處"));
+        assert_eq!(d.read(0, 99), b"a\nB\tC\nd\n!e");
+        assert_eq!((0..4).map(|l| d.changes.line(l)).collect::<Vec<_>>(), vec![None, Some(Unsaved), None, Some(Unsaved)]);
+        assert!(d.replace_all("z").is_err());
+    }
+
+    #[test]
+    fn unescape_extended() {
+        assert_eq!(unescape(r"a\nb\r\t\\x\q\"), "a\nb\r\t\\x\\q\\");
     }
 
     #[test]
